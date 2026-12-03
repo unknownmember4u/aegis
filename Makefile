@@ -6,7 +6,7 @@ ENV_FILE ?= .env
 MIGRATIONS_DIR ?= migrations
 
 .PHONY: help check-tools fmt test build vet check
-.PHONY: migrate-status migrate-version migrate-up migrate-down
+.PHONY: migrate-status migrate-version migrate-up
 
 # Load local credentials and execute Goose.
 GOOSE_RUN = set -a && . "$(CURDIR)/$(ENV_FILE)" && set +a && \
@@ -61,8 +61,3 @@ migrate-up: ## Apply pending database migrations
 	@test -f "$(ENV_FILE)" || (echo "Missing $(ENV_FILE)"; exit 1)
 	@test -x "$(GOOSE)" || (echo "Goose not found: $(GOOSE)"; exit 1)
 	@$(GOOSE_RUN) up
-
-migrate-down: ## Roll back the latest database migration
-	@test -f "$(ENV_FILE)" || (echo "Missing $(ENV_FILE)"; exit 1)
-	@test -x "$(GOOSE)" || (echo "Goose not found: $(GOOSE)"; exit 1)
-	@$(GOOSE_RUN) down
