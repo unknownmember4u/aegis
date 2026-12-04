@@ -72,6 +72,7 @@ proto: ## Generate Go code from Protocol Buffer contracts
 	@mkdir -p internal/pb
 	@PATH="$(GOPATH_BIN):$$PATH" protoc \
 		--proto_path=proto \
+		--proto_path=/usr/include \
 		--go_out=internal/pb --go_opt=paths=source_relative \
 		--go-grpc_out=internal/pb --go-grpc_opt=paths=source_relative \
 		proto/aegis/v1/*.proto

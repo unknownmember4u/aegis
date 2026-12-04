@@ -27,7 +27,7 @@ jobs:
       - name: Install protobuf compiler and Go tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
           go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
           go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.6
           go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
