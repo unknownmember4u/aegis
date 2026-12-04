@@ -1,0 +1,583 @@
+openapi: 3.1.0
+info:
+  title: AEGIS Control Plane API
+  version: 0.1.0
+  summary: Foundation REST API for AEGIS health, environment management, and read-only audit verification.
+  description: |
+    Initial P0 REST API contract for the AEGIS modular-monolith control plane.
+
+    ## Authentication and RBAC Status (P0 Development Limitation)
+    Session and RBAC enforcement is **not yet implemented** in the P0 foundation
+    handlers. Routes under `/api/v1/*` are explicitly marked as **development-only**
+    until authentication and per-environment RBAC middleware (`viewer`, `operator`,
+    `approver`, `admin`) are implemented in Phase 1.
+
+    ## Security Invariants
+    - No unrestricted SQL or shell execution endpoints exist.
+    - `GET /api/v1/audit/verify` is strictly read-only.
+    - Raw credentials and database secrets are never returned.
+
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development control plane
+
+tags:
+  - name: Health
+    description: Liveness, readiness, and build metadata endpoints
+  - name: Environments
+    description: Infrastructure environment management (development-only unauthenticated in P0)
+  - name: Audit
+    description: Append-only audit log reading and independent chain verification (development-only unauthenticated in P0)
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Planned session/API bearer token (not yet enforced in P0)
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: aegis_session
+      description: Planned HTTP-only session cookie (not yet enforced in P0)
+
+  parameters:
+    LimitParam:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of records to return (1..100, default 50).
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+    OffsetParam:
+      name: offset
+      in: query
+      required: false
+      description: Zero-based pagination offset.
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    EnvironmentIDParam:
+      name: environment_id
+      in: path
+      required: true
+      description: Environment UUID.
+      schema:
+        type: string
+        format: uuid
+
+  schemas:
+    HealthStatus:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum: [alive, ready, not_ready]
+        database:
+          type: string
+          enum: [up, down]
+        error:
+          type: string
+
+    VersionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - version
+        - env
+        - go_version
+      properties:
+        version:
+          type: string
+          example: 0.1.0-dev
+        env:
+          type: string
+          example: development
+        go_version:
+          type: string
+          example: go1.27.4
+
+    Environment:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - slug
+        - status
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[a-z0-9][a-z0-9-]*$"
+        status:
+          type: string
+          enum: [active, disabled]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    CreateEnvironmentRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - slug
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[a-z0-9][a-z0-9-]*$"
+
+    EnvironmentListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - total
+        - limit
+        - offset
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Environment"
+        total:
+          type: integer
+          minimum: 0
+        limit:
+          type: integer
+          minimum: 1
+        offset:
+          type: integer
+          minimum: 0
+
+    AuditEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - occurred_at
+        - environment_id
+        - event_type
+        - outcome
+        - details
+        - previous_hash
+        - entry_hash
+      properties:
+        id:
+          type: string
+          format: uuid
+        occurred_at:
+          type: string
+          format: date-time
+        environment_id:
+          type: string
+          format: uuid
+        actor_user_id:
+          type: ["string", "null"]
+          format: uuid
+        event_type:
+          type: string
+        target_type:
+          type: ["string", "null"]
+        target_id:
+          type: ["string", "null"]
+        outcome:
+          type: string
+          enum: [success, failure, denied, pending]
+        correlation_id:
+          type: ["string", "null"]
+          format: uuid
+        details:
+          type: object
+          additionalProperties: true
+        previous_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        entry_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+
+    AuditListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - total
+        - limit
+        - offset
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditEntry"
+        total:
+          type: integer
+          minimum: 0
+        limit:
+          type: integer
+          minimum: 1
+        offset:
+          type: integer
+          minimum: 0
+
+    AuditFinding:
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        entry_id:
+          type: ["string", "null"]
+          format: uuid
+
+    AuditVerificationReport:
+      type: object
+      additionalProperties: false
+      required:
+        - valid
+        - total_entries
+        - valid_hashes
+        - invalid_hashes
+        - genesis_count
+        - linked_entry_count
+        - disconnected_entries
+        - duplicate_links
+        - missing_predecessors
+        - chain_head_present
+        - chain_head_valid
+        - findings
+        - verified_at
+      properties:
+        valid:
+          type: boolean
+        total_entries:
+          type: integer
+          minimum: 0
+        valid_hashes:
+          type: integer
+          minimum: 0
+        invalid_hashes:
+          type: integer
+          minimum: 0
+        genesis_count:
+          type: integer
+          minimum: 0
+        linked_entry_count:
+          type: integer
+          minimum: 0
+        disconnected_entries:
+          type: integer
+          minimum: 0
+        duplicate_links:
+          type: integer
+          minimum: 0
+        missing_predecessors:
+          type: integer
+          minimum: 0
+        chain_head_present:
+          type: boolean
+        chain_head_valid:
+          type: boolean
+        chain_head_entry_id:
+          type: ["string", "null"]
+          format: uuid
+        chain_head_hash:
+          type: ["string", "null"]
+          pattern: "^[0-9a-f]{64}$"
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditFinding"
+        verified_at:
+          type: string
+          format: date-time
+
+    ErrorBody:
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - error
+        - request_id
+      properties:
+        error:
+          $ref: "#/components/schemas/ErrorBody"
+        request_id:
+          type: string
+
+paths:
+  /health/live:
+    get:
+      operationId: getLiveness
+      tags: [Health]
+      summary: Process liveness probe
+      description: Returns 200 when the HTTP process is running. No authentication required.
+      responses:
+        "200":
+          description: Control plane process is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+
+  /health/ready:
+    get:
+      operationId: getReadiness
+      tags: [Health]
+      summary: Service readiness probe
+      description: Checks PostgreSQL connectivity using PingContext. No authentication required.
+      responses:
+        "200":
+          description: Control plane and PostgreSQL connection are ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+        "503":
+          description: Control plane is not ready (e.g. database unreachable)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+
+  /api/v1/version:
+    get:
+      operationId: getVersion
+      tags: [Health]
+      summary: Build and runtime version metadata
+      description: "Development-only unauthenticated endpoint returning build version and runtime environment name. Planned RBAC: viewer+."
+      x-development-only: true
+      x-required-role: viewer
+      responses:
+        "200":
+          description: Runtime version information
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VersionResponse"
+
+  /api/v1/environments:
+    get:
+      operationId: listEnvironments
+      tags: [Environments]
+      summary: List infrastructure environments
+      description: "Development-only unauthenticated endpoint. Planned auth: bearer/session. Planned RBAC: viewer+ scoped to membership."
+      x-development-only: true
+      x-required-role: viewer
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/OffsetParam"
+      responses:
+        "200":
+          description: Paginated list of environments
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnvironmentListResponse"
+        "400":
+          description: Invalid pagination parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+    post:
+      operationId: createEnvironment
+      tags: [Environments]
+      summary: Create an infrastructure environment
+      description: "Development-only unauthenticated endpoint. Creates the environment and appends an audit entry atomically. Planned auth: bearer/session. Planned RBAC: admin."
+      x-development-only: true
+      x-required-role: admin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateEnvironmentRequest"
+      responses:
+        "201":
+          description: Environment created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Environment"
+        "400":
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Environment slug already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/environments/{environment_id}:
+    get:
+      operationId: getEnvironment
+      tags: [Environments]
+      summary: Get an environment by ID
+      description: "Development-only unauthenticated endpoint. Planned auth: bearer/session. Planned RBAC: viewer+ on environment."
+      x-development-only: true
+      x-required-role: viewer
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentIDParam"
+      responses:
+        "200":
+          description: Environment details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Environment"
+        "400":
+          description: Invalid environment UUID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Environment not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/audit:
+    get:
+      operationId: listAuditEntries
+      tags: [Audit]
+      summary: List append-only audit entries
+      description: "Development-only unauthenticated endpoint. Planned auth: bearer/session. Planned RBAC: viewer+ / auditor scoped to environment."
+      x-development-only: true
+      x-required-role: viewer
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/OffsetParam"
+        - name: environment_id
+          in: query
+          required: false
+          description: Filter by environment UUID.
+          schema:
+            type: string
+            format: uuid
+        - name: event_type
+          in: query
+          required: false
+          description: Filter by exact event type.
+          schema:
+            type: string
+        - name: outcome
+          in: query
+          required: false
+          description: Filter by outcome.
+          schema:
+            type: string
+            enum: [success, failure, denied, pending]
+      responses:
+        "200":
+          description: Paginated audit entries ordered newest-first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditListResponse"
+        "400":
+          description: Invalid filter or pagination parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/audit/verify:
+    get:
+      operationId: verifyAuditChain
+      tags: [Audit]
+      summary: Verify audit hash-chain integrity (read-only)
+      description: |
+        Read-only endpoint invoking the independent audit verifier to validate
+        canonical SHA-256 entry hashes, predecessor links, genesis uniqueness,
+        and chain-head consistency. Never modifies audit records.
+        Development-only unauthenticated endpoint; planned RBAC: viewer+ / auditor.
+      x-development-only: true
+      x-required-role: viewer
+      responses:
+        "200":
+          description: Audit chain verification report (valid may be true or false)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditVerificationReport"
+        "500":
+          description: Verification failed due to database or query error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"

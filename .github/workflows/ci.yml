@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-test:
+    name: Build, Contracts, and Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install protobuf compiler and Go tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.6
+          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Check Go formatting
+        run: |
+          unformatted="$(gofmt -l ./cmd ./internal ./test)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files detected:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Validate protobuf definitions and code generation
+        run: |
+          make proto
+          go vet ./internal/pb/...
+
+      - name: Validate Goose migrations
+        run: goose -dir migrations validate
+
+      - name: Validate OpenAPI 3.1 contract
+        run: go test -v ./internal/api -run TestOpenAPIContractValid
+
+      - name: Run unit tests
+        run: |
+          mkdir -p reports
+          go test -v -json ./... > reports/unit-tests.jsonl
+          go test -v ./...
+
+      - name: Build all Go commands
+        run: go build ./cmd/...
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-report
+          path: reports/unit-tests.jsonl
+          if-no-files-found: ignore
+
+  postgres-integration:
+    name: PostgreSQL Integration Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: aegis
+          POSTGRES_USER: aegis
+          POSTGRES_PASSWORD: ci-owner-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U aegis -d aegis"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Goose and PostgreSQL client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client
+          go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Initialize non-owner runtime role and apply migrations
+        env:
+          PGPASSWORD: ci-owner-password
+        run: |
+          psql -h 127.0.0.1 -U aegis -d aegis -v ON_ERROR_STOP=1 \
+            -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aegis_app') THEN CREATE ROLE aegis_app LOGIN PASSWORD 'ci-app-password'; END IF; END \$\$;"
+          goose -dir migrations postgres "postgres://aegis:ci-owner-password@127.0.0.1:5432/aegis?sslmode=disable" up
+          goose -dir migrations postgres "postgres://aegis:ci-owner-password@127.0.0.1:5432/aegis?sslmode=disable" status
+
+      - name: Run isolated PostgreSQL integration tests
+        env:
+          AEGIS_TEST_ADMIN_URL: "postgres://aegis:ci-owner-password@127.0.0.1:5432/aegis?sslmode=disable"
+          AEGIS_TEST_APP_URL: "postgres://aegis_app:ci-app-password@127.0.0.1:5432/aegis?sslmode=disable"
+        run: |
+          set -o pipefail
+          mkdir -p reports
+          go test -v -tags=integration ./test/integration/... | tee reports/integration-tests.log
+
+      - name: Upload integration test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-test-log
+          path: reports/integration-tests.log
+          if-no-files-found: ignore

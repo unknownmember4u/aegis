@@ -1,0 +1,106 @@
+syntax = "proto3";
+
+package aegis.v1;
+
+option go_package = "github.com/unknownmember4u/aegis/internal/pb/aegis/v1;aegisv1";
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "aegis/v1/common.proto";
+
+// RegisterAgentRequest enrolls a Scout agent using a one-time enrolment token.
+message RegisterAgentRequest {
+  RequestMetadata metadata = 1;
+  UUID environment_id = 2;
+  string hostname = 3;
+  string agent_version = 4;
+  // Raw one-time enrolment token presented over mTLS/TLS during initial registration only.
+  string enrolment_token = 5;
+  map<string, string> labels = 6;
+}
+
+// RegisterAgentResponse returns the assigned agent identity upon enrolment.
+message RegisterAgentResponse {
+  UUID correlation_id = 1;
+  AgentIdentity identity = 2;
+  google.protobuf.Timestamp registered_at = 3;
+  int64 heartbeat_interval_seconds = 4;
+}
+
+// AgentHeartbeat reports liveness and local buffer health from Scout.
+message AgentHeartbeat {
+  RequestMetadata metadata = 1;
+  AgentIdentity identity = 2;
+  HealthStatus status = 3;
+  google.protobuf.Timestamp observed_at = 4;
+  uint64 buffered_events = 5;
+  uint64 dropped_events = 6;
+}
+
+// HostInventory describes a monitored Linux host discovered by Scout.
+message HostInventory {
+  string external_key = 1;
+  string hostname = 2;
+  string os_name = 3;
+  string os_version = 4;
+  string kernel_version = 5;
+  string architecture = 6;
+  uint32 cpu_cores = 7;
+  uint64 memory_bytes = 8;
+  uint64 uptime_seconds = 9;
+  google.protobuf.Timestamp observed_at = 10;
+}
+
+// ContainerInventory describes a Docker container discovered on a host.
+message ContainerInventory {
+  string external_key = 1;
+  string name = 2;
+  string image = 3;
+  string state = 4;
+  string status_detail = 5;
+  uint32 restart_count = 6;
+  map<string, string> labels = 7;
+  google.protobuf.Timestamp started_at = 8;
+  google.protobuf.Timestamp observed_at = 9;
+
+  // Reserved for removed unrestricted command dump field.
+  reserved 10;
+  reserved "raw_inspect_dump";
+}
+
+// ResourceObservation carries a discovery snapshot for any supported resource kind.
+message ResourceObservation {
+  RequestMetadata metadata = 1;
+  AgentIdentity identity = 2;
+  ResourceKind kind = 3;
+  string external_key = 4;
+  string name = 5;
+  string status = 6;
+  google.protobuf.Struct attributes = 7;
+  google.protobuf.Timestamp observed_at = 8;
+  HostInventory host = 9;
+  ContainerInventory container = 10;
+}
+
+// AgentEvent reports a discrete runtime event observed by Scout.
+message AgentEvent {
+  RequestMetadata metadata = 1;
+  AgentIdentity identity = 2;
+  UUID event_id = 3;
+  string event_type = 4;
+  ResourceKind resource_kind = 5;
+  string resource_external_key = 6;
+  string severity = 7;
+  google.protobuf.Struct payload = 8;
+  google.protobuf.Timestamp occurred_at = 9;
+}
+
+// ServerAck confirms receipt and persistence of a Scout stream message.
+message ServerAck {
+  UUID correlation_id = 1;
+  UUID acknowledged_message_id = 2;
+  bool accepted = 3;
+  google.protobuf.Timestamp server_time = 4;
+  ErrorDetail error = 5;
+}
+

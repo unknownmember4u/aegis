@@ -9,16 +9,22 @@ verifiable recovery actions.
 
 ## Project Status
 
-AEGIS is under active development.
+AEGIS is currently in its **P0 Foundation** stage:
 
-The initial development scope is:
-- Linux hosts
-- Docker containers
-- PostgreSQL-backed infrastructure inventory
-- Governed and auditable recovery workflows
-
-Kubernetes support and optional AI-assisted investigation are planned for
-later development phases.
+- **Implemented in P0:**
+  - Go modular-monolith control plane (`cmd/controlplane`) with HTTP health probes (`/health/live`, `/health/ready`), version metadata, environment CRUD (development-only unauthenticated routes), and read-only audit listing/verification.
+  - Minimal Scout agent lifecycle entrypoint (`cmd/scout`) with outbound-only design and zero arbitrary shell execution.
+  - Operator CLI (`cmd/aegisctl`) with `version`, `health`, and read-only `audit verify`.
+  - PostgreSQL 18 schema (`00001_foundation.sql`, `00002_audit_foundation.sql`, `00003_runtime_audit_read_and_grants.sql`) with owner (`aegis`) vs. runtime (`aegis_app`) role separation and SHA-256 hash-chained `audit_entries`.
+  - Independent read-only audit chain verifier (`internal/audit`).
+  - OpenAPI 3.1 contract (`api/openapi.yaml`) and Protocol Buffer v1 contracts (`proto/aegis/v1/*.proto` + generated Go types in `internal/pb/aegis/v1`).
+  - Unit tests, isolated PostgreSQL integration tests, and GitHub Actions CI.
+- **Not yet implemented (planned in later phases):**
+  - Production authentication/session enforcement and RBAC middleware.
+  - Scout discovery & live gRPC streaming handlers (Atlas inventory & dependency graph).
+  - Incident Engine, Simulator, Guardian CEL policy engine, Recovery, and Verifier workflows.
+  - React + TypeScript Console and optional Python Brain (Gemini API) advisory service.
+  - Kubernetes support.
 
 ## Design Principles
 
@@ -50,48 +56,62 @@ later development phases.
 
 ## Technology Stack
 
-- **Control plane and agents:** Go
-- **AI service:** Python
-- **Web console:** React and TypeScript
-- **Database:** PostgreSQL
-- **Agent communication:** gRPC and Protocol Buffers
-- **Web API:** REST and OpenAPI
-- **Policy engine:** CEL
-- **AI integration:** Gemini API, optional
+- **Control plane and agents:** Go (`1.27.4`)
+- **AI service (planned):** Python
+- **Web console (planned):** React and TypeScript
+- **Database:** PostgreSQL 18 (`pgx/v5`, Goose SQL migrations)
+- **Agent communication:** gRPC and Protocol Buffers (`proto/aegis/v1`)
+- **Web API:** REST and OpenAPI 3.1 (`api/openapi.yaml`)
 
 ## Repository Structure
 
 ```text
-cmd/             Application entry points
-internal/        Private Go application modules
-proto/           Versioned agent communication contracts
-brain/           Python AI service
-console/         React and TypeScript frontend
-deploy/          Local deployment configurations
-migrations/      Database migrations
-api/             OpenAPI specifications
-test/            Automated test suites and fixtures
-docs/adr/        Architecture Decision Records
+cmd/
+  controlplane/  Control plane HTTP server entrypoint
+  scout/         Scout agent entrypoint
+  aegisctl/      Operator CLI entrypoint
+internal/
+  api/           REST router, middleware, and OpenAPI contract test
+  audit/         Independent read-only audit hash-chain verifier
+  config/        Environment configuration loading, validation, and redaction
+  pb/            Generated Go Protocol Buffer and gRPC code
+  store/         PostgreSQL connection pool, transactions, and queries
+proto/           Versioned agent communication contracts (aegis/v1)
+migrations/      Forward-only Goose SQL migrations
+api/             OpenAPI 3.1 specification (openapi.yaml)
+deploy/          Local Docker Compose configuration
+test/            Isolated PostgreSQL integration tests and fixtures
+docs/            Database design, guides, and ADRs
+.github/         GitHub Actions CI workflow
 ```
 
 ## Development
 
-Development is performed locally. The project is designed to work without
-paid cloud infrastructure.
+See the documentation guides for full setup and workflow instructions:
 
-Build, test, deployment and contribution instructions will be documented
-as their corresponding components are implemented.
+- [Development Guide](docs/development.md) — Local PostgreSQL, migrations, protobuf generation, and running binaries.
+- [Testing Guide](docs/testing.md) — Unit tests, isolated PostgreSQL integration tests, and CI checks.
+- [Database Design](docs/database-design.md) — Logical schema, roles, partitioning, and migration conventions.
+- [Security Model](docs/security-model.md) — Role separation, secret handling, and current P0 limitations.
+- [Audit Integrity](docs/audit-integrity.md) — SHA-256 hash chaining, trust boundary, and independent verification.
+
+Quick verification commands:
+
+```bash
+make check-tools
+make check
+make build
+make test-integration
+make audit-verify
+```
 
 ## Security
 
 AEGIS is designed around least privilege, explicit authorization,
 registered operations, policy enforcement, auditability and independent
-verification.
-
-AI-generated suggestions are advisory and must pass the same governance
-controls as other proposed operations.
+verification. See [Security Model](docs/security-model.md) for active controls
+and explicit P0 development-only limitations.
 
 ## License
 
 License selection is pending.
-

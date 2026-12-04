@@ -1,0 +1,71 @@
+syntax = "proto3";
+
+package aegis.v1;
+
+option go_package = "github.com/unknownmember4u/aegis/internal/pb/aegis/v1;aegisv1";
+
+import "google/protobuf/timestamp.proto";
+import "aegis/v1/common.proto";
+import "aegis/v1/scout.proto";
+
+// ControlPlaneHealthRequest queries control-plane gRPC readiness.
+message ControlPlaneHealthRequest {
+  RequestMetadata metadata = 1;
+}
+
+// ControlPlaneHealthResponse reports control-plane health and version.
+message ControlPlaneHealthResponse {
+  UUID correlation_id = 1;
+  HealthStatus status = 2;
+  string version = 3;
+  google.protobuf.Timestamp server_time = 4;
+}
+
+// ScoutStreamMessage wraps messages sent outbound from Scout to the control plane.
+message ScoutStreamMessage {
+  UUID message_id = 1;
+  RequestMetadata metadata = 2;
+
+  oneof payload {
+    AgentHeartbeat heartbeat = 10;
+    ResourceObservation observation = 11;
+    AgentEvent event = 12;
+  }
+
+  // Reserve space for future registered-action execution status reporting.
+  reserved 13;
+  reserved "arbitrary_command_output";
+}
+
+// ControlStreamMessage wraps server responses sent over the Scout-initiated stream.
+// Arbitrary shell execution instructions are intentionally forbidden by ADR-003.
+message ControlStreamMessage {
+  UUID message_id = 1;
+  UUID correlation_id = 2;
+
+  oneof payload {
+    ServerAck ack = 10;
+    ControlPlaneHealthResponse health = 11;
+  }
+
+  // Reserve slot for future explicitly-registered, token-authorized action dispatch.
+  reserved 12;
+  reserved "shell_command";
+}
+
+// ControlPlaneService defines the outbound-only agent communication contract.
+// Scout always initiates connections to the control plane (ADR-003).
+service ControlPlaneService {
+  // GetControlPlaneHealth checks control-plane gRPC availability.
+  rpc GetControlPlaneHealth(ControlPlaneHealthRequest) returns (ControlPlaneHealthResponse);
+
+  // RegisterAgent enrolls a Scout instance with a one-time enrolment token.
+  rpc RegisterAgent(RegisterAgentRequest) returns (RegisterAgentResponse);
+
+  // Heartbeat submits a unary liveness heartbeat from Scout.
+  rpc Heartbeat(AgentHeartbeat) returns (ServerAck);
+
+  // Connect establishes Scout's persistent outbound bidirectional stream.
+  rpc Connect(stream ScoutStreamMessage) returns (stream ControlStreamMessage);
+}
+

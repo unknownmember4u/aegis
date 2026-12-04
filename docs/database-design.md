@@ -236,7 +236,7 @@ A single database user that owns tables cannot be prevented from modifying them 
 | Role | Purpose | Privileges |
 |---|---|---|
 | `aegis` | Schema owner and Goose migration runner | Owns database, schemas, tables, sequences, and partitions; runs `migrate-up` |
-| `aegis_app` | Control-plane runtime connection role | `USAGE` on schema; `SELECT, INSERT, UPDATE, DELETE` on operational tables; **`SELECT, INSERT` only** on `audit_entries` (no `UPDATE`, `DELETE`, or `TRUNCATE`); `SELECT, UPDATE` on `audit_chain_head` |
+| `aegis_app` | Control-plane runtime connection role | `USAGE` on schema; least-privilege table grants (`SELECT, INSERT, UPDATE` on `users`, `environments`, `enrolment_tokens`; `SELECT, INSERT, UPDATE, DELETE` on `environment_memberships`, `sessions`); **`SELECT, INSERT` only** on `audit_entries` (no `UPDATE`, `DELETE`, or `TRUNCATE`); **zero direct privileges** on `audit_chain_heads` (`SECURITY DEFINER` trigger maintains chain head); **`SELECT` only** on `audit_chain_head_status` view |
 
 `aegis_app` cannot tamper with existing `audit_entries` rows even if application code has a bug or SQL injection flaw.
 
@@ -266,4 +266,14 @@ Migrations are rolled out incrementally alongside application phases rather than
 | **Stage 4: Incident Management** | Event ingestion & correlation | `events` (daily partitioned), `incidents`, `incident_events`, `incident_evidence`, `incident_hypotheses` |
 | **Stage 5: Governance & Recovery** | Policy, approval & verified recovery | `action_registry`, `policies`, `recovery_actions`, `approvals`, `execution_tokens`, `verification_results` |
 | **Stage 6: Reliability & Hardening** | Tamper-evident audit, job queue & role separation | `audit_chain_head`, `audit_entries`, `jobs`, `aegis_app` role and `GRANT`/`REVOKE` permissions |
+
+---
+
+## 11. Applied P0 Migrations
+
+The audit foundation (`00002`) was promoted into P0 alongside Stage 1 (`00001`) so every P0 control-plane mutation is recorded in an immutable hash chain from day one:
+
+- `migrations/00001_foundation.sql` — `users`, `environments`, `environment_memberships`, `sessions`, `enrolment_tokens`.
+- `migrations/00002_audit_foundation.sql` — `pgcrypto`, `audit_chain_heads` (singleton), `audit_entries`, `SECURITY DEFINER` hash-chain trigger `maintain_audit_hash_chain()`, immutability trigger `reject_audit_mutation()`, and `aegis_app` audit grants/revocations.
+- `migrations/00003_runtime_audit_read_and_grants.sql` — idempotent Stage 1 table grants for `aegis_app`, explicit `REVOKE CREATE ON SCHEMA public`, and the read-only `audit_chain_head_status` view for runtime verification.
 

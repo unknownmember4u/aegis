@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package aegis.v1;
+
+option go_package = "github.com/unknownmember4u/aegis/internal/pb/aegis/v1;aegisv1";
+
+import "google/protobuf/timestamp.proto";
+
+// UUID is represented as a canonical lowercase hyphenated RFC 4122/9562 string.
+// Example: "01950f80-9a1b-7c2d-8e3f-123456789abc".
+message UUID {
+  string value = 1;
+}
+
+// RequestMetadata carries tracing and correlation context across RPCs and streams.
+message RequestMetadata {
+  UUID correlation_id = 1;
+  google.protobuf.Timestamp sent_at = 2;
+  string client_version = 3;
+}
+
+// AgentIdentity uniquely identifies a Scout installation within an environment.
+message AgentIdentity {
+  UUID agent_id = 1;
+  UUID environment_id = 2;
+  string hostname = 3;
+  string agent_version = 4;
+  map<string, string> labels = 5;
+
+  // Field 6 reserved for removed legacy plaintext token field.
+  reserved 6;
+  reserved "raw_token";
+}
+
+// ResourceKind enumerates supported Phase 1 infrastructure resource types.
+enum ResourceKind {
+  RESOURCE_KIND_UNSPECIFIED = 0;
+  RESOURCE_KIND_HOST = 1;
+  RESOURCE_KIND_CONTAINER = 2;
+  RESOURCE_KIND_IMAGE = 3;
+  RESOURCE_KIND_NETWORK = 4;
+  RESOURCE_KIND_VOLUME = 5;
+}
+
+// HealthStatus represents reported component health.
+enum HealthStatus {
+  HEALTH_STATUS_UNSPECIFIED = 0;
+  HEALTH_STATUS_HEALTHY = 1;
+  HEALTH_STATUS_DEGRADED = 2;
+  HEALTH_STATUS_UNHEALTHY = 3;
+}
+
+// ErrorDetail provides structured non-sensitive diagnostic information.
+message ErrorDetail {
+  string code = 1;
+  string message = 2;
+  UUID correlation_id = 3;
+}
+
