@@ -236,7 +236,7 @@ A single database user that owns tables cannot be prevented from modifying them 
 | Role | Purpose | Privileges |
 |---|---|---|
 | `aegis` | Schema owner and Goose migration runner | Owns database, schemas, tables, sequences, and partitions; runs `migrate-up` |
-| `aegis_app` | Control-plane runtime connection role | `USAGE` on schema; least-privilege table grants (`SELECT, INSERT, UPDATE` on `users`, `environments`, `enrolment_tokens`; `SELECT, INSERT, UPDATE, DELETE` on `environment_memberships`, `sessions`); **`SELECT, INSERT` only** on `audit_entries` (no `UPDATE`, `DELETE`, or `TRUNCATE`); **zero direct privileges** on `audit_chain_heads` (`SECURITY DEFINER` trigger maintains chain head); **`SELECT` only** on `audit_chain_head_status` view |
+| `aegis_app` | Control-plane runtime connection role | `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION`; `USAGE` on schema `public`; no `CREATE`/`TEMP` on database `aegis` and no `CREATE` on schema `public`; least-privilege table grants (`SELECT, INSERT, UPDATE` on `users`, `environments`, `enrolment_tokens`; `SELECT, INSERT, UPDATE, DELETE` on `environment_memberships`, `sessions`); **`SELECT, INSERT` only** on `audit_entries` (no `UPDATE`, `DELETE`, or `TRUNCATE`); **zero direct privileges** on `audit_chain_heads` (`SECURITY DEFINER` trigger maintains chain head); **`SELECT` only** on `audit_chain_head_status` view |
 
 `aegis_app` cannot tamper with existing `audit_entries` rows even if application code has a bug or SQL injection flaw.
 
@@ -271,7 +271,9 @@ Migrations are rolled out incrementally alongside application phases rather than
 
 ## 11. Applied P0 Migrations
 
-The audit foundation (`00002`) was promoted into P0 alongside Stage 1 (`00001`) so every P0 control-plane mutation is recorded in an immutable hash chain from day one:
+The audit foundation (`00002`) was promoted into P0 alongside Stage 1 (`00001`) so every P0 control-plane mutation is recorded in an immutable hash chain from day one.
+
+**Initialization prerequisite:** On a fresh PostgreSQL instance, the `aegis` owner role, `aegis` database, and `aegis_app` runtime role must be created **before** applying `00002_audit_foundation.sql` (see [Development Guide](development.md)).
 
 - `migrations/00001_foundation.sql` — `users`, `environments`, `environment_memberships`, `sessions`, `enrolment_tokens`.
 - `migrations/00002_audit_foundation.sql` — `pgcrypto`, `audit_chain_heads` (singleton), `audit_entries`, `SECURITY DEFINER` hash-chain trigger `maintain_audit_hash_chain()`, immutability trigger `reject_audit_mutation()`, and `aegis_app` audit grants/revocations.

@@ -114,7 +114,10 @@ jobs:
           PGPASSWORD: ci-owner-password
         run: |
           psql -h 127.0.0.1 -U aegis -d aegis -v ON_ERROR_STOP=1 \
-            -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aegis_app') THEN CREATE ROLE aegis_app LOGIN PASSWORD 'ci-app-password'; END IF; END \$\$;"
+            -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aegis_app') THEN CREATE ROLE aegis_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD 'ci-app-password'; END IF; END \$\$;" \
+            -c "REVOKE CREATE, TEMP ON DATABASE aegis FROM PUBLIC, aegis_app;" \
+            -c "REVOKE CREATE ON SCHEMA public FROM PUBLIC, aegis_app;" \
+            -c "GRANT USAGE ON SCHEMA public TO aegis_app;"
           goose -dir migrations postgres "postgres://aegis:ci-owner-password@127.0.0.1:5432/aegis?sslmode=disable" up
           goose -dir migrations postgres "postgres://aegis:ci-owner-password@127.0.0.1:5432/aegis?sslmode=disable" status
 

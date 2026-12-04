@@ -89,21 +89,27 @@ docs/            Database design, guides, and ADRs
 
 See the documentation guides for full setup and workflow instructions:
 
-- [Development Guide](docs/development.md) — Local PostgreSQL, migrations, protobuf generation, and running binaries.
+- [Development Guide](docs/development.md) — Exact fresh PostgreSQL 18 initialization sequence, role setup, migrations, protobuf generation, and running binaries.
 - [Testing Guide](docs/testing.md) — Unit tests, isolated PostgreSQL integration tests, and CI checks.
 - [Database Design](docs/database-design.md) — Logical schema, roles, partitioning, and migration conventions.
-- [Security Model](docs/security-model.md) — Role separation, secret handling, and current P0 limitations.
+- [Security Model](docs/security-model.md) — Role separation, loopback-only P0 HTTP binding, secret handling, and current P0 limitations.
 - [Audit Integrity](docs/audit-integrity.md) — SHA-256 hash chaining, trust boundary, and independent verification.
 
-Quick verification commands:
+Fresh local setup and verification sequence (after creating `.env` per [Development Guide](docs/development.md)):
 
 ```bash
 make check-tools
+make dev-up
+# Create & harden the non-owner aegis_app role before applying migrations (see docs/development.md)
+make migrate-up
+make migrate-status
 make check
 make build
 make test-integration
 make audit-verify
 ```
+
+Note: In P0, `cmd/controlplane` enforces literal loopback-only HTTP binding (`127.0.0.1` / `[::1]`) because authentication and RBAC middleware belong to Phase 1.
 
 ## Security
 
