@@ -26,6 +26,23 @@ AEGIS is currently in its **P0 Foundation** stage:
   - React + TypeScript Console and optional Python Brain (Gemini API) advisory service.
   - Kubernetes support.
 
+### Console concept mockups
+
+The Console is planned for a later phase. These light-theme portfolio concepts illustrate its intended infrastructure, incident investigation, and governed change-impact workflows; they are not screenshots of an implemented interface.
+
+<table>
+  <tr>
+    <td align="center"><img src="https://github.com/user-attachments/assets/283179b0-f88c-41e5-8027-8953f2e31e29" alt="AEGIS infrastructure overview concept" width="320"></td>
+    <td align="center"><img src="https://github.com/user-attachments/assets/edf6e4f3-8b1b-4687-b6de-416572bb0ca8" alt="AEGIS incident investigation concept" width="320"></td>
+    <td align="center"><img src="https://github.com/user-attachments/assets/3a8968f3-88b9-4555-b538-b6952b458ba1" alt="AEGIS change impact and governance concept" width="320"></td>
+  </tr>
+  <tr>
+    <th>Infrastructure overview</th>
+    <th>Incident investigation</th>
+    <th>Change impact and governance</th>
+  </tr>
+</table>
+
 ## Design Principles
 
 - Local-first operation and zero mandatory cloud infrastructure.
