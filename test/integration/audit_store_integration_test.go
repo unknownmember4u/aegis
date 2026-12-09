@@ -21,6 +21,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/unknownmember4u/aegis/internal/api"
 	"github.com/unknownmember4u/aegis/internal/audit"
+	"github.com/unknownmember4u/aegis/internal/auth"
 	"github.com/unknownmember4u/aegis/internal/store"
 )
 
@@ -159,16 +160,42 @@ func TestRuntimeConnectionAndEnvironmentAuditFlow(t *testing.T) {
 	_, appStore := setupIsolatedTestDB(t)
 	ctx := context.Background()
 
+	hasher, err := auth.NewPasswordHasher(auth.DefaultArgon2Params(), auth.DefaultArgon2MaxConcurrent)
+	if err != nil {
+		t.Fatalf("NewPasswordHasher: %v", err)
+	}
+	sessMgr, err := auth.NewSessionManagerWithHasher(appStore, time.Hour, hasher)
+	if err != nil {
+		t.Fatalf("NewSessionManagerWithHasher: %v", err)
+	}
+	rl, err := auth.NewAuthRateLimiter(auth.DefaultRateLimiterConfig())
+	if err != nil {
+		t.Fatalf("NewAuthRateLimiter: %v", err)
+	}
+	authz, err := auth.NewAuthorizer(appStore)
+	if err != nil {
+		t.Fatalf("NewAuthorizer: %v", err)
+	}
+
+	const trustedOrigin = "http://127.0.0.1:8080"
 	handler := api.NewHandler(api.Deps{
-		Store: appStore,
+		Store:          appStore,
+		AuthStore:      appStore,
+		RBACStore:      appStore,
+		PasswordHasher: hasher,
+		SessionManager: sessMgr,
+		RateLimiter:    rl,
+		Authorizer:     authz,
 		AuditVerifier: api.AuditVerifierFunc(func(ctx context.Context) (audit.Report, error) {
 			return audit.VerifyChain(ctx, appStore.Raw())
 		}),
-		Version: "0.1.0-integration",
-		Env:     "test",
+		Version:        "0.1.0-integration",
+		Env:            "test",
+		SessionTTL:     time.Hour,
+		TrustedOrigins: []string{trustedOrigin},
 	})
 
-	// 1. Readiness probe.
+	// 1. Readiness probe (public).
 	req := httptest.NewRequest(http.MethodGet, "/health/ready", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -176,8 +203,45 @@ func TestRuntimeConnectionAndEnvironmentAuditFlow(t *testing.T) {
 		t.Fatalf("GET /health/ready = %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 2. Create environment (should create environment + audit entry atomically).
+	// 1b. Protected endpoint rejects unauthenticated request.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/environments", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /api/v1/environments = %d, want 401", rec.Code)
+	}
+
+	// 1c. Obtain CSRF token, bootstrap initial admin + env, and log in.
+	csrfCookie, csrfToken := getIntegrationCSRF(t, handler)
+	const adminEmail = "admin@aegis.local"
+	const adminPass = "integration-strong-passphrase-1"
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/bootstrap", strings.NewReader(`{"email":"`+adminEmail+`","password":"`+adminPass+`","environment_name":"Bootstrap Env","environment_slug":"bootstrap-env"}`))
+	req.Header.Set("Origin", trustedOrigin)
+	req.Header.Set("X-CSRF-Token", csrfToken)
+	req.AddCookie(csrfCookie)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/auth/bootstrap = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"email":"`+adminEmail+`","password":"`+adminPass+`"}`))
+	req.Header.Set("Origin", trustedOrigin)
+	req.Header.Set("X-CSRF-Token", csrfToken)
+	req.AddCookie(csrfCookie)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/auth/login = %d: %s", rec.Code, rec.Body.String())
+	}
+	sessCookie := extractCookieNamed(t, rec.Result().Cookies(), "aegis_session")
+
+	// 2. Create environment (should create environment + admin membership + audit entry atomically).
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/environments", strings.NewReader(`{"name":"Production","slug":"production"}`))
+	req.Header.Set("Origin", trustedOrigin)
+	req.Header.Set("X-CSRF-Token", csrfToken)
+	req.AddCookie(csrfCookie)
+	req.AddCookie(sessCookie)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -190,6 +254,10 @@ func TestRuntimeConnectionAndEnvironmentAuditFlow(t *testing.T) {
 
 	// 3. Duplicate slug returns 409.
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/environments", strings.NewReader(`{"name":"Production Dup","slug":"production"}`))
+	req.Header.Set("Origin", trustedOrigin)
+	req.Header.Set("X-CSRF-Token", csrfToken)
+	req.AddCookie(csrfCookie)
+	req.AddCookie(sessCookie)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusConflict {
@@ -198,6 +266,7 @@ func TestRuntimeConnectionAndEnvironmentAuditFlow(t *testing.T) {
 
 	// 4. Get environment by ID.
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/environments/"+created.ID.String(), nil)
+	req.AddCookie(sessCookie)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -206,6 +275,7 @@ func TestRuntimeConnectionAndEnvironmentAuditFlow(t *testing.T) {
 
 	// 5. Audit listing contains environment.created.
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/audit?environment_id="+created.ID.String(), nil)
+	req.AddCookie(sessCookie)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -227,7 +297,7 @@ func TestRuntimeConnectionAndEnvironmentAuditFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyChain error: %v", err)
 	}
-	if !rep.Valid || rep.TotalEntries != 1 || !rep.ChainHeadValid {
+	if !rep.Valid || rep.TotalEntries != 4 || !rep.ChainHeadValid {
 		t.Fatalf("unexpected verification report: %+v", rep)
 	}
 }

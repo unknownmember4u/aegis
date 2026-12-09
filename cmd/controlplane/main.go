@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/unknownmember4u/aegis/internal/api"
 	"github.com/unknownmember4u/aegis/internal/audit"
+	"github.com/unknownmember4u/aegis/internal/auth"
 	"github.com/unknownmember4u/aegis/internal/config"
 	"github.com/unknownmember4u/aegis/internal/store"
 )
@@ -46,15 +48,11 @@ func main() {
 		}
 	}()
 
-	handler := api.NewHandler(api.Deps{
-		Store: db,
-		AuditVerifier: api.AuditVerifierFunc(func(ctx context.Context) (audit.Report, error) {
-			return audit.VerifyChain(ctx, db.Raw())
-		}),
-		Logger:  logger,
-		Version: cfg.Version,
-		Env:     cfg.Env,
-	})
+	handler, err := newControlPlaneHandler(cfg, db, logger)
+	if err != nil {
+		logger.Error("failed to initialize HTTP handler", "error", err.Error())
+		os.Exit(1)
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -90,4 +88,42 @@ func main() {
 		}
 		logger.Info("control plane shut down cleanly")
 	}
+}
+
+func newControlPlaneHandler(cfg config.ControlPlaneConfig, db *store.DB, logger *slog.Logger) (http.Handler, error) {
+	hasher, err := auth.NewPasswordHasher(auth.DefaultArgon2Params(), cfg.AuthArgon2MaxConcurrent)
+	if err != nil {
+		return nil, fmt.Errorf("init password hasher: %w", err)
+	}
+	sessionMgr, err := auth.NewSessionManagerWithHasher(db, cfg.AuthSessionTTL, hasher)
+	if err != nil {
+		return nil, fmt.Errorf("init session manager: %w", err)
+	}
+	rateLimiter, err := auth.NewAuthRateLimiter(cfg.AuthRateLimit)
+	if err != nil {
+		return nil, fmt.Errorf("init rate limiter: %w", err)
+	}
+	authorizer, err := auth.NewAuthorizer(db)
+	if err != nil {
+		return nil, fmt.Errorf("init authorizer: %w", err)
+	}
+
+	return api.NewHandler(api.Deps{
+		Store:          db,
+		AuthStore:      db,
+		RBACStore:      db,
+		PasswordHasher: hasher,
+		SessionManager: sessionMgr,
+		RateLimiter:    rateLimiter,
+		Authorizer:     authorizer,
+		AuditVerifier: api.AuditVerifierFunc(func(ctx context.Context) (audit.Report, error) {
+			return audit.VerifyChain(ctx, db.Raw())
+		}),
+		Logger:         logger,
+		Version:        cfg.Version,
+		Env:            cfg.Env,
+		SessionTTL:     cfg.AuthSessionTTL,
+		CookieSecure:   cfg.AuthCookieSecure,
+		TrustedOrigins: cfg.TrustedOrigins,
+	}), nil
 }

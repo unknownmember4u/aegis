@@ -1,16 +1,20 @@
 openapi: 3.1.0
 info:
   title: AEGIS Control Plane API
-  version: 0.1.0
-  summary: Foundation REST API for AEGIS health, environment management, and read-only audit verification.
+  version: 0.2.0
+  summary: REST API for AEGIS authentication, health probes, environment management, and read-only audit verification.
   description: |
-    Initial P0 REST API contract for the AEGIS modular-monolith control plane.
+    REST API contract for the AEGIS modular-monolith control plane.
 
-    ## Authentication and RBAC Status (P0 Development Limitation)
-    Session and RBAC enforcement is **not yet implemented** in the P0 foundation
-    handlers. Routes under `/api/v1/*` are explicitly marked as **development-only**
-    until authentication and per-environment RBAC middleware (`viewer`, `operator`,
-    `approver`, `admin`) are implemented in Phase 1.
+    ## Authentication and CSRF Protection
+    - Health probes (`/health/live`, `/health/ready`) are unauthenticated.
+    - All `/api/v1/*` endpoints (except `/api/v1/auth/csrf`, `/api/v1/auth/bootstrap`,
+      and `/api/v1/auth/login`) require an active `aegis_session` HttpOnly session cookie.
+    - All state-changing `/api/v1/*` requests (`POST`, `PUT`, `PATCH`, `DELETE`) require:
+      1. A trusted `Origin` (or `Referer`) matching `AEGIS_TRUSTED_ORIGINS` (HTTPS in staging/production, loopback-only in development/test).
+      2. Valid `Sec-Fetch-Site` (`same-origin` or `none`) when supplied.
+      3. Double-submit CSRF verification matching the `aegis_csrf` cookie and `X-CSRF-Token` header.
+    - Raw session tokens and password hashes are never returned in JSON responses.
 
     ## Security Invariants
     - No unrestricted SQL or shell execution endpoints exist.
@@ -24,22 +28,30 @@ servers:
 tags:
   - name: Health
     description: Liveness, readiness, and build metadata endpoints
+  - name: Authentication
+    description: CSRF initialization, race-safe initial bootstrap, session login/logout, and current principal
   - name: Environments
-    description: Infrastructure environment management (development-only unauthenticated in P0)
+    description: Authenticated infrastructure environment management
   - name: Audit
-    description: Append-only audit log reading and independent chain verification (development-only unauthenticated in P0)
+    description: Append-only audit log reading and independent chain verification
 
 components:
   securitySchemes:
-    bearerAuth:
-      type: http
-      scheme: bearer
-      description: Planned session/API bearer token (not yet enforced in P0)
     sessionCookie:
       type: apiKey
       in: cookie
       name: aegis_session
-      description: Planned HTTP-only session cookie (not yet enforced in P0)
+      description: HttpOnly, SameSite=Lax session cookie backed by SHA-256 hashed sessions in PostgreSQL.
+    csrfCookie:
+      type: apiKey
+      in: cookie
+      name: aegis_csrf
+      description: HttpOnly, SameSite=Lax CSRF double-submit cookie issued by GET /api/v1/auth/csrf.
+    csrfHeader:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: 32-byte base64url CSRF token echoed from GET /api/v1/auth/csrf on unsafe requests.
 
   parameters:
     LimitParam:
@@ -103,6 +115,225 @@ components:
         go_version:
           type: string
           example: go1.27.4
+
+    CSRFTokenResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - csrf_token
+      properties:
+        csrf_token:
+          type: string
+          minLength: 43
+          maxLength: 43
+
+    User:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - email
+        - status
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        status:
+          type: string
+          enum: [active, disabled]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    SessionSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - user_id
+        - created_at
+        - expires_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: ["string", "null"]
+          format: date-time
+        revoked_at:
+          type: ["string", "null"]
+          format: date-time
+
+    EnvironmentMembership:
+      type: object
+      additionalProperties: false
+      required:
+        - user_id
+        - environment_id
+        - role
+        - created_at
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        environment_id:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [viewer, operator, approver, admin]
+        environment_status:
+          type: string
+          enum: [active, disabled]
+        created_at:
+          type: string
+          format: date-time
+
+    EnvironmentMembershipWithEnv:
+      type: object
+      additionalProperties: false
+      required:
+        - user_id
+        - environment_id
+        - environment_name
+        - environment_slug
+        - environment_status
+        - role
+        - created_at
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        environment_id:
+          type: string
+          format: uuid
+        environment_name:
+          type: string
+        environment_slug:
+          type: string
+        environment_status:
+          type: string
+          enum: [active, disabled]
+        role:
+          type: string
+          enum: [viewer, operator, approver, admin]
+        created_at:
+          type: string
+          format: date-time
+
+    BootstrapRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - password
+        - environment_name
+        - environment_slug
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          format: password
+          minLength: 12
+          maxLength: 128
+        environment_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        environment_slug:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[a-z0-9][a-z0-9-]*$"
+
+    BootstrapResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - user
+      properties:
+        user:
+          $ref: "#/components/schemas/User"
+        environment:
+          $ref: "#/components/schemas/Environment"
+        membership:
+          $ref: "#/components/schemas/EnvironmentMembership"
+
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          format: password
+          minLength: 1
+          maxLength: 128
+
+    LoginResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - user
+        - session
+      properties:
+        user:
+          $ref: "#/components/schemas/User"
+        session:
+          $ref: "#/components/schemas/SessionSummary"
+
+    LogoutResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum: [logged_out]
+
+    MeResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - user
+        - session
+        - memberships
+      properties:
+        user:
+          $ref: "#/components/schemas/User"
+        session:
+          $ref: "#/components/schemas/SessionSummary"
+        memberships:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnvironmentMembershipWithEnv"
 
     Environment:
       type: object
@@ -197,7 +428,7 @@ components:
           type: string
           format: date-time
         environment_id:
-          type: string
+          type: ["string", "null"]
           format: uuid
         actor_user_id:
           type: ["string", "null"]
@@ -355,6 +586,7 @@ paths:
       tags: [Health]
       summary: Process liveness probe
       description: Returns 200 when the HTTP process is running. No authentication required.
+      security: []
       responses:
         "200":
           description: Control plane process is alive
@@ -369,6 +601,7 @@ paths:
       tags: [Health]
       summary: Service readiness probe
       description: Checks PostgreSQL connectivity using PingContext. No authentication required.
+      security: []
       responses:
         "200":
           description: Control plane and PostgreSQL connection are ready
@@ -383,14 +616,217 @@ paths:
               schema:
                 $ref: "#/components/schemas/HealthStatus"
 
+  /api/v1/auth/csrf:
+    get:
+      operationId: getCSRFToken
+      tags: [Authentication]
+      summary: Initialize CSRF token cookie
+      description: Issues a fresh cryptographically random CSRF token in the HttpOnly `aegis_csrf` cookie and returns the token value for `X-CSRF-Token`. Does not expose session credentials.
+      security: []
+      responses:
+        "200":
+          description: CSRF token issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CSRFTokenResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/auth/bootstrap:
+    post:
+      operationId: bootstrapInitialAdmin
+      tags: [Authentication]
+      summary: Bootstrap initial administrator and environment
+      description: Race-safe, one-time initial administrator and environment creation when zero users exist. Permanently closes after the first user is created. Requires CSRF token/cookie, trusted Origin, and passes IP rate limiting before Argon2id hashing.
+      security:
+        - csrfCookie: []
+          csrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BootstrapRequest"
+      responses:
+        "201":
+          description: Initial administrator and environment created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BootstrapResponse"
+        "400":
+          description: Invalid request payload or password requirements not met
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Missing or invalid CSRF token or untrusted Origin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Bootstrap has already been completed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Authentication service unavailable or Argon2id capacity saturated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/auth/login:
+    post:
+      operationId: login
+      tags: [Authentication]
+      summary: Authenticate user and issue HttpOnly session cookie
+      description: Validates email and password with Argon2id after IP/email rate-limit checks, sets the `aegis_session` HttpOnly cookie, and returns safe user/session metadata without the raw session token. Requires CSRF token/cookie and trusted Origin.
+      security:
+        - csrfCookie: []
+          csrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Authentication succeeded (`aegis_session` cookie set)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "400":
+          description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Invalid email or password (uniform generic response)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Missing or invalid CSRF token or untrusted Origin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Authentication service unavailable or Argon2id capacity saturated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      tags: [Authentication]
+      summary: Revoke current session and clear session cookie
+      description: Revokes the active session matching the `aegis_session` cookie, records an `auth.logout` audit event, and clears the cookie. Requires valid session, CSRF token/cookie, and trusted Origin.
+      security:
+        - sessionCookie: []
+          csrfCookie: []
+          csrfHeader: []
+      responses:
+        "200":
+          description: Session revoked and cookie cleared
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LogoutResponse"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Missing or invalid CSRF token or untrusted Origin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/auth/me:
+    get:
+      operationId: getCurrentPrincipal
+      tags: [Authentication]
+      summary: Return authenticated user, session metadata, and environment memberships
+      description: Returns the authenticated user's profile, current session metadata, and environment memberships without exposing password hashes, token hashes, or raw session tokens.
+      security:
+        - sessionCookie: []
+      responses:
+        "200":
+          description: Current authenticated principal
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeResponse"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/version:
     get:
       operationId: getVersion
       tags: [Health]
       summary: Build and runtime version metadata
-      description: "Development-only unauthenticated endpoint returning build version and runtime environment name. Planned RBAC: viewer+."
-      x-development-only: true
-      x-required-role: viewer
+      description: Authenticated endpoint returning build version and runtime environment name.
+      security:
+        - sessionCookie: []
       responses:
         "200":
           description: Runtime version information
@@ -398,27 +834,39 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/VersionResponse"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/environments:
     get:
       operationId: listEnvironments
       tags: [Environments]
-      summary: List infrastructure environments
-      description: "Development-only unauthenticated endpoint. Planned auth: bearer/session. Planned RBAC: viewer+ scoped to membership."
-      x-development-only: true
-      x-required-role: viewer
+      summary: List infrastructure environments accessible to the current user
+      description: Returns paginated environments in which the authenticated user holds a membership.
+      security:
+        - sessionCookie: []
       parameters:
         - $ref: "#/components/parameters/LimitParam"
         - $ref: "#/components/parameters/OffsetParam"
       responses:
         "200":
-          description: Paginated list of environments
+          description: Paginated list of accessible environments
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/EnvironmentListResponse"
         "400":
           description: Invalid pagination parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required or session invalid
           content:
             application/json:
               schema:
@@ -434,9 +882,11 @@ paths:
       operationId: createEnvironment
       tags: [Environments]
       summary: Create an infrastructure environment
-      description: "Development-only unauthenticated endpoint. Creates the environment and appends an audit entry atomically. Planned auth: bearer/session. Planned RBAC: admin."
-      x-development-only: true
-      x-required-role: admin
+      description: Creates an environment, assigns creator `admin` membership, and appends an audit entry atomically. Requires an authenticated user holding an `admin` role, CSRF token/cookie, and trusted Origin.
+      security:
+        - sessionCookie: []
+          csrfCookie: []
+          csrfHeader: []
       requestBody:
         required: true
         content:
@@ -452,6 +902,18 @@ paths:
                 $ref: "#/components/schemas/Environment"
         "400":
           description: Invalid request payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient permissions or invalid CSRF/Origin
           content:
             application/json:
               schema:
@@ -474,9 +936,9 @@ paths:
       operationId: getEnvironment
       tags: [Environments]
       summary: Get an environment by ID
-      description: "Development-only unauthenticated endpoint. Planned auth: bearer/session. Planned RBAC: viewer+ on environment."
-      x-development-only: true
-      x-required-role: viewer
+      description: Returns environment details for an authenticated user holding at least `viewer` membership on the target environment.
+      security:
+        - sessionCookie: []
       parameters:
         - $ref: "#/components/parameters/EnvironmentIDParam"
       responses:
@@ -488,6 +950,18 @@ paths:
                 $ref: "#/components/schemas/Environment"
         "400":
           description: Invalid environment UUID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient permissions for target environment
           content:
             application/json:
               schema:
@@ -510,9 +984,9 @@ paths:
       operationId: listAuditEntries
       tags: [Audit]
       summary: List append-only audit entries
-      description: "Development-only unauthenticated endpoint. Planned auth: bearer/session. Planned RBAC: viewer+ / auditor scoped to environment."
-      x-development-only: true
-      x-required-role: viewer
+      description: Returns paginated audit entries scoped to the requested environment (or environments where the authenticated user holds membership).
+      security:
+        - sessionCookie: []
       parameters:
         - $ref: "#/components/parameters/LimitParam"
         - $ref: "#/components/parameters/OffsetParam"
@@ -549,6 +1023,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient permissions for target environment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: Internal server error
           content:
@@ -564,10 +1050,10 @@ paths:
       description: |
         Read-only endpoint invoking the independent audit verifier to validate
         canonical SHA-256 entry hashes, predecessor links, genesis uniqueness,
-        and chain-head consistency. Never modifies audit records.
-        Development-only unauthenticated endpoint; planned RBAC: viewer+ / auditor.
-      x-development-only: true
-      x-required-role: viewer
+        and chain-head consistency. Never modifies audit records. Requires
+        authentication and an active environment membership.
+      security:
+        - sessionCookie: []
       responses:
         "200":
           description: Audit chain verification report (valid may be true or false)
@@ -575,6 +1061,18 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AuditVerificationReport"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Active environment membership required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: Verification failed due to database or query error
           content:

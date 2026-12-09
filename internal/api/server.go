@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/unknownmember4u/aegis/internal/audit"
+	"github.com/unknownmember4u/aegis/internal/auth"
 	"github.com/unknownmember4u/aegis/internal/store"
 )
 
@@ -26,8 +27,6 @@ const (
 	defaultReqTimeout = 15 * time.Second
 	requestIDHeader   = "X-Request-Id"
 	maxRequestIDLen   = 64
-	devAuthModeHeader = "X-AEGIS-Dev-Mode"
-	devAuthModeBanner = "unauthenticated-p0-development-only"
 )
 
 var (
@@ -55,22 +54,40 @@ func (f AuditVerifierFunc) VerifyChain(ctx context.Context) (audit.Report, error
 // Deps holds dependencies required by the HTTP API router.
 type Deps struct {
 	Store          store.Store
+	AuthStore      store.AuthStore
+	RBACStore      store.RBACStore
+	PasswordHasher *auth.PasswordHasher
+	SessionManager *auth.SessionManager
+	RateLimiter    *auth.AuthRateLimiter
+	Authorizer     *auth.Authorizer
 	AuditVerifier  AuditVerifier
 	Logger         *slog.Logger
 	Version        string
 	Env            string
 	RequestTimeout time.Duration
 	MaxBodyBytes   int64
+	SessionTTL     time.Duration
+	CookieSecure   bool
+	TrustedOrigins []string
 }
 
 type server struct {
 	store          store.Store
+	authStore      store.AuthStore
+	rbacStore      store.RBACStore
+	passwordHasher *auth.PasswordHasher
+	sessionManager *auth.SessionManager
+	rateLimiter    *auth.AuthRateLimiter
+	authorizer     *auth.Authorizer
 	auditVerifier  AuditVerifier
 	logger         *slog.Logger
 	version        string
 	env            string
 	requestTimeout time.Duration
 	maxBodyBytes   int64
+	sessionTTL     time.Duration
+	cookieSecure   bool
+	trustedOrigins map[string]struct{}
 }
 
 type errorEnvelope struct {
@@ -90,7 +107,7 @@ type listResponse[T any] struct {
 	Offset int `json:"offset"`
 }
 
-// NewHandler constructs the HTTP handler with middleware and P0 REST routes.
+// NewHandler constructs the HTTP handler with middleware, authentication, CSRF, and REST routes.
 func NewHandler(deps Deps) http.Handler {
 	logger := deps.Logger
 	if logger == nil {
@@ -105,27 +122,85 @@ func NewHandler(deps Deps) http.Handler {
 		maxBody = defaultBodyLimit
 	}
 
+	authStore := deps.AuthStore
+	if authStore == nil {
+		if as, ok := deps.Store.(store.AuthStore); ok {
+			authStore = as
+		}
+	}
+	rbacStore := deps.RBACStore
+	if rbacStore == nil {
+		if rs, ok := deps.Store.(store.RBACStore); ok {
+			rbacStore = rs
+		}
+	}
+	authorizer := deps.Authorizer
+	if authorizer == nil && rbacStore != nil {
+		authorizer, _ = auth.NewAuthorizer(rbacStore)
+	}
+
+	sessionTTL := deps.SessionTTL
+	if sessionTTL <= 0 && deps.SessionManager != nil {
+		sessionTTL = deps.SessionManager.TTL()
+	}
+	if sessionTTL <= 0 {
+		sessionTTL = auth.DefaultSessionTTL
+	}
+
+	trusted := make(map[string]struct{}, len(deps.TrustedOrigins))
+	for _, raw := range deps.TrustedOrigins {
+		if norm, ok := normalizeOriginHeader(strings.TrimSpace(raw)); ok {
+			trusted[norm] = struct{}{}
+		}
+	}
+
 	s := &server{
 		store:          deps.Store,
+		authStore:      authStore,
+		rbacStore:      rbacStore,
+		passwordHasher: deps.PasswordHasher,
+		sessionManager: deps.SessionManager,
+		rateLimiter:    deps.RateLimiter,
+		authorizer:     authorizer,
 		auditVerifier:  deps.AuditVerifier,
 		logger:         logger,
 		version:        deps.Version,
 		env:            deps.Env,
 		requestTimeout: reqTimeout,
 		maxBodyBytes:   maxBody,
+		sessionTTL:     sessionTTL,
+		cookieSecure:   deps.CookieSecure,
+		trustedOrigins: trusted,
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health/live", s.handleLive)
-	mux.HandleFunc("GET /health/ready", s.handleReady)
-	mux.HandleFunc("GET /api/v1/version", s.handleVersion)
-	mux.HandleFunc("GET /api/v1/environments", s.handleListEnvironments)
-	mux.HandleFunc("POST /api/v1/environments", s.handleCreateEnvironment)
-	mux.HandleFunc("GET /api/v1/environments/{environment_id}", s.handleGetEnvironment)
-	mux.HandleFunc("GET /api/v1/audit", s.handleListAuditEntries)
-	mux.HandleFunc("GET /api/v1/audit/verify", s.handleVerifyAudit)
+	apiMux := http.NewServeMux()
+	// Public auth initialization and login routes (CSRF-protected on unsafe methods).
+	apiMux.HandleFunc("GET /api/v1/auth/csrf", s.handleGetCSRF)
+	apiMux.HandleFunc("POST /api/v1/auth/bootstrap", s.handleBootstrap)
+	apiMux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
 
-	var handler http.Handler = mux
+	// Authenticated routes.
+	protect := func(h http.HandlerFunc) http.Handler {
+		return s.requireAuthMiddleware(h)
+	}
+	apiMux.Handle("POST /api/v1/auth/logout", protect(s.handleLogout))
+	apiMux.Handle("GET /api/v1/auth/me", protect(s.handleMe))
+	apiMux.Handle("GET /api/v1/version", protect(s.handleVersion))
+	apiMux.Handle("GET /api/v1/environments", protect(s.handleListEnvironments))
+	apiMux.Handle("POST /api/v1/environments", protect(s.handleCreateEnvironment))
+	apiMux.Handle("GET /api/v1/environments/{environment_id}", protect(s.handleGetEnvironment))
+	apiMux.Handle("GET /api/v1/audit", protect(s.handleListAuditEntries))
+	apiMux.Handle("GET /api/v1/audit/verify", protect(s.handleVerifyAudit))
+	apiMux.Handle("/", protect(func(w http.ResponseWriter, r *http.Request) {
+		s.writeError(w, r, http.StatusNotFound, "not_found", "requested endpoint was not found")
+	}))
+
+	rootMux := http.NewServeMux()
+	rootMux.HandleFunc("GET /health/live", s.handleLive)
+	rootMux.HandleFunc("GET /health/ready", s.handleReady)
+	rootMux.Handle("/api/v1/", s.csrfMiddleware(apiMux))
+
+	var handler http.Handler = rootMux
 	handler = s.timeoutMiddleware(handler)
 	handler = s.panicRecoveryMiddleware(handler)
 	handler = s.accessLogMiddleware(handler)
@@ -169,7 +244,6 @@ func (s *server) handleReady(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleVersion(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set(devAuthModeHeader, devAuthModeBanner)
 	writeJSON(w, http.StatusOK, map[string]string{
 		"version":    s.version,
 		"env":        s.env,
@@ -178,14 +252,19 @@ func (s *server) handleVersion(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleListEnvironments(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set(devAuthModeHeader, devAuthModeBanner)
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok || s.rbacStore == nil {
+		s.writeError(w, r, http.StatusUnauthorized, "unauthenticated", "authentication required")
+		return
+	}
+
 	limit, offset, err := parsePagination(r)
 	if err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
 		return
 	}
 
-	items, total, err := s.store.ListEnvironments(r.Context(), limit, offset)
+	items, total, err := s.rbacStore.ListEnvironmentsForUser(r.Context(), principal.User.ID, limit, offset)
 	if err != nil {
 		s.handleStoreError(w, r, "list environments", err)
 		return
@@ -205,17 +284,25 @@ type createEnvironmentBody struct {
 }
 
 func (s *server) handleCreateEnvironment(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set(devAuthModeHeader, devAuthModeBanner)
-	r.Body = http.MaxBytesReader(w, r.Body, s.maxBodyBytes)
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok || s.rbacStore == nil {
+		s.writeError(w, r, http.StatusUnauthorized, "unauthenticated", "authentication required")
+		return
+	}
+
+	hasAdmin, err := s.rbacStore.HasAnyAdminMembership(r.Context(), principal.User.ID)
+	if err != nil {
+		s.handleStoreError(w, r, "check environment admin permission", err)
+		return
+	}
+	if !hasAdmin {
+		s.recordAuthzDenied(r.Context(), principal.User.ID, nil, "environment", "", "POST /api/v1/environments", string(auth.PermEnvironmentAdmin))
+		s.writeError(w, r, http.StatusForbidden, "forbidden", "environment administrator role required")
+		return
+	}
 
 	var body createEnvironmentBody
-	if err := decodeStrictJSON(r.Body, &body); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			s.writeError(w, r, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds maximum allowed size")
-			return
-		}
-		s.writeError(w, r, http.StatusBadRequest, "invalid_json", err.Error())
+	if !s.decodeJSONBody(w, r, &body) {
 		return
 	}
 
@@ -230,15 +317,11 @@ func (s *server) handleCreateEnvironment(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	var corrID *uuid.UUID
-	if parsed, err := uuid.Parse(RequestIDFromContext(r.Context())); err == nil {
-		corrID = &parsed
-	}
-
-	env, err := s.store.CreateEnvironment(r.Context(), store.CreateEnvironmentInput{
+	env, _, err := s.rbacStore.CreateEnvironmentWithAdmin(r.Context(), store.CreateEnvironmentWithAdminInput{
 		Name:          name,
 		Slug:          slug,
-		CorrelationID: corrID,
+		CreatorUserID: principal.User.ID,
+		CorrelationID: correlationUUID(r.Context()),
 	})
 	if err != nil {
 		s.handleStoreError(w, r, "create environment", err)
@@ -249,11 +332,26 @@ func (s *server) handleCreateEnvironment(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *server) handleGetEnvironment(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set(devAuthModeHeader, devAuthModeBanner)
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok || s.authorizer == nil || s.store == nil {
+		s.writeError(w, r, http.StatusUnauthorized, "unauthenticated", "authentication required")
+		return
+	}
+
 	rawID := r.PathValue("environment_id")
 	id, err := uuid.Parse(rawID)
 	if err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "invalid_uuid", "environment_id must be a valid UUID")
+		return
+	}
+
+	if _, err := s.authorizer.AuthorizeEnvironment(r.Context(), principal.User.ID, id, auth.PermEnvironmentRead); err != nil {
+		if errors.Is(err, auth.ErrForbidden) {
+			s.recordAuthzDenied(r.Context(), principal.User.ID, &id, "environment", id.String(), "GET /api/v1/environments/{environment_id}", string(auth.PermEnvironmentRead))
+			s.writeError(w, r, http.StatusForbidden, "forbidden", "insufficient permissions for target environment")
+			return
+		}
+		s.handleStoreError(w, r, "authorize environment read", err)
 		return
 	}
 
@@ -267,7 +365,12 @@ func (s *server) handleGetEnvironment(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) handleListAuditEntries(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set(devAuthModeHeader, devAuthModeBanner)
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok || s.authorizer == nil || s.rbacStore == nil || s.store == nil {
+		s.writeError(w, r, http.StatusUnauthorized, "unauthenticated", "authentication required")
+		return
+	}
+
 	limit, offset, err := parsePagination(r)
 	if err != nil {
 		s.writeError(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
@@ -290,9 +393,33 @@ func (s *server) handleListAuditEntries(w http.ResponseWriter, r *http.Request) 
 		filter.EnvironmentID = &parsed
 	}
 
-	if filter.Outcome != "" && !isValidOutcome(filter.Outcome) {
+	if filter.Outcome != "" && !store.IsValidAuditOutcome(filter.Outcome) {
 		s.writeError(w, r, http.StatusBadRequest, "invalid_input", "outcome must be one of success, failure, denied, pending")
 		return
+	}
+
+	if filter.EnvironmentID != nil {
+		if _, err := s.authorizer.AuthorizeEnvironment(r.Context(), principal.User.ID, *filter.EnvironmentID, auth.PermAuditRead); err != nil {
+			if errors.Is(err, auth.ErrForbidden) {
+				s.recordAuthzDenied(r.Context(), principal.User.ID, filter.EnvironmentID, "environment", filter.EnvironmentID.String(), "GET /api/v1/audit", string(auth.PermAuditRead))
+				s.writeError(w, r, http.StatusForbidden, "forbidden", "insufficient permissions for target environment")
+				return
+			}
+			s.handleStoreError(w, r, "authorize audit read", err)
+			return
+		}
+	} else {
+		hasAny, err := s.rbacStore.HasAnyMembership(r.Context(), principal.User.ID)
+		if err != nil {
+			s.handleStoreError(w, r, "check user memberships", err)
+			return
+		}
+		if !hasAny {
+			s.recordAuthzDenied(r.Context(), principal.User.ID, nil, "audit", "", "GET /api/v1/audit", string(auth.PermAuditRead))
+			s.writeError(w, r, http.StatusForbidden, "forbidden", "active environment membership required")
+			return
+		}
+		filter.AccessibleByUserID = &principal.User.ID
 	}
 
 	items, total, err := s.store.ListAuditEntries(r.Context(), filter)
@@ -310,7 +437,23 @@ func (s *server) handleListAuditEntries(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *server) handleVerifyAudit(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set(devAuthModeHeader, devAuthModeBanner)
+	principal, ok := PrincipalFromContext(r.Context())
+	if !ok || s.rbacStore == nil {
+		s.writeError(w, r, http.StatusUnauthorized, "unauthenticated", "authentication required")
+		return
+	}
+
+	hasAny, err := s.rbacStore.HasAnyMembership(r.Context(), principal.User.ID)
+	if err != nil {
+		s.handleStoreError(w, r, "check user memberships", err)
+		return
+	}
+	if !hasAny {
+		s.recordAuthzDenied(r.Context(), principal.User.ID, nil, "audit", "", "GET /api/v1/audit/verify", string(auth.PermAuditVerify))
+		s.writeError(w, r, http.StatusForbidden, "forbidden", "active environment membership required")
+		return
+	}
+
 	if s.auditVerifier == nil {
 		s.writeError(w, r, http.StatusInternalServerError, "verifier_unavailable", "audit verifier is not configured")
 		return
@@ -387,15 +530,6 @@ func parsePagination(r *http.Request) (int, int, error) {
 		offset = v
 	}
 	return limit, offset, nil
-}
-
-func isValidOutcome(outcome string) bool {
-	switch outcome {
-	case "success", "failure", "denied", "pending":
-		return true
-	default:
-		return false
-	}
 }
 
 // RequestIDFromContext returns the correlation/request ID bound to ctx.

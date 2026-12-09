@@ -33,6 +33,11 @@ func TestOpenAPIContractValid(t *testing.T) {
 	expectedPaths := map[string][]string{
 		"/health/live":                          {"get"},
 		"/health/ready":                         {"get"},
+		"/api/v1/auth/csrf":                     {"get"},
+		"/api/v1/auth/bootstrap":                {"post"},
+		"/api/v1/auth/login":                    {"post"},
+		"/api/v1/auth/logout":                   {"post"},
+		"/api/v1/auth/me":                       {"get"},
 		"/api/v1/version":                       {"get"},
 		"/api/v1/environments":                  {"get", "post"},
 		"/api/v1/environments/{environment_id}": {"get"},
@@ -50,8 +55,13 @@ func TestOpenAPIContractValid(t *testing.T) {
 			t.Fatalf("path %s is not a map", path)
 		}
 		for _, m := range methods {
-			if _, ok := item[m]; !ok {
+			rawOp, ok := item[m]
+			if !ok {
 				t.Fatalf("path %s missing method %s", path, m)
+			}
+			op, _ := rawOp.(map[string]any)
+			if devOnly, hasDevOnly := op["x-development-only"]; hasDevOnly && devOnly == true {
+				t.Fatalf("path %s %s still marked x-development-only", path, m)
 			}
 		}
 	}
@@ -65,8 +75,17 @@ func TestOpenAPIContractValid(t *testing.T) {
 		t.Fatal("missing component schemas")
 	}
 	params, _ := components["parameters"].(map[string]any)
-	if _, ok := components["securitySchemes"].(map[string]any); !ok {
+	secSchemes, ok := components["securitySchemes"].(map[string]any)
+	if !ok {
 		t.Fatal("missing securitySchemes documentation")
+	}
+	if _, hasBearer := secSchemes["bearerAuth"]; hasBearer {
+		t.Fatal("openapi.yaml must not claim bearerAuth when only cookie auth is implemented")
+	}
+	for _, requiredScheme := range []string{"sessionCookie", "csrfCookie", "csrfHeader"} {
+		if _, exists := secSchemes[requiredScheme]; !exists {
+			t.Fatalf("missing required securityScheme %q", requiredScheme)
+		}
 	}
 
 	verifyRefs(t, doc, schemas, params)

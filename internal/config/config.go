@@ -46,6 +46,7 @@ type ControlPlaneConfig struct {
 	AuthCookieSecure        bool
 	AuthArgon2MaxConcurrent int
 	AuthRateLimit           auth.RateLimiterConfig
+	TrustedOrigins          []string
 }
 
 // LogValue redacts sensitive credentials when logged with slog.
@@ -68,6 +69,7 @@ func (c ControlPlaneConfig) LogValue() slog.Value {
 		slog.Int("auth_rate_limit_email_max", c.AuthRateLimit.EmailMaxAttempts),
 		slog.Duration("auth_rate_limit_email_window", c.AuthRateLimit.EmailWindow),
 		slog.Int("auth_rate_limit_max_entries", c.AuthRateLimit.MaxEntries),
+		slog.Any("trusted_origins", c.TrustedOrigins),
 	)
 }
 
@@ -202,6 +204,12 @@ func LoadControlPlane(lookup func(string) (string, bool)) (ControlPlaneConfig, e
 		errs = append(errs, fmt.Errorf("auth rate limit configuration: %w", err))
 	}
 
+	rawTrustedOrigins, _ := lookup("AEGIS_TRUSTED_ORIGINS")
+	trustedOrigins, err := parseAndValidateTrustedOrigins(env, httpAddr, rawTrustedOrigins)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("AEGIS_TRUSTED_ORIGINS: %w", err))
+	}
+
 	if len(errs) > 0 {
 		return ControlPlaneConfig{}, errors.Join(errs...)
 	}
@@ -221,6 +229,7 @@ func LoadControlPlane(lookup func(string) (string, bool)) (ControlPlaneConfig, e
 		AuthCookieSecure:        cookieSecure,
 		AuthArgon2MaxConcurrent: argon2MaxConcurrent,
 		AuthRateLimit:           rateCfg,
+		TrustedOrigins:          trustedOrigins,
 	}, nil
 }
 
@@ -491,4 +500,82 @@ func parseBoolOrDefault(lookup func(string) (string, bool), key string, fallback
 		return false, fmt.Errorf("must be a boolean (true or false), got %q", val)
 	}
 	return b, nil
+}
+
+func parseAndValidateTrustedOrigins(env, httpAddr, raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	isProdOrStaging := env == "production" || env == "staging"
+
+	if trimmed == "" {
+		if isProdOrStaging {
+			return nil, fmt.Errorf("explicit HTTPS trusted origins are required in %s", env)
+		}
+		if err := ValidateHTTPBindAddr(httpAddr); err == nil {
+			return []string{"http://" + httpAddr}, nil
+		}
+		return nil, nil
+	}
+
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[string]struct{}, len(parts))
+	origins := make([]string, 0, len(parts))
+
+	for _, part := range parts {
+		candidate := strings.TrimSpace(part)
+		if candidate == "" {
+			return nil, errors.New("must not contain empty origin entries")
+		}
+		normalized, err := normalizeAndValidateOrigin(candidate, isProdOrStaging)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[normalized]; !dup {
+			seen[normalized] = struct{}{}
+			origins = append(origins, normalized)
+		}
+	}
+	return origins, nil
+}
+
+func normalizeAndValidateOrigin(raw string, requireHTTPS bool) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid origin %q", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if requireHTTPS {
+		if scheme != "https" {
+			return "", fmt.Errorf("origin %q must use https scheme in staging/production", raw)
+		}
+	} else if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("origin %q must use http or https scheme", raw)
+	}
+	if u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("origin %q must not contain userinfo, path, query, or fragment", raw)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("origin %q must include a host", raw)
+	}
+	hostname := u.Hostname()
+	if hostname == "" {
+		return "", fmt.Errorf("origin %q has empty hostname", raw)
+	}
+	if port := u.Port(); port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return "", fmt.Errorf("origin %q has invalid port %q", raw, port)
+		}
+	}
+	if !requireHTTPS && !isLoopbackHostname(hostname) {
+		return "", fmt.Errorf("origin %q must be loopback-only in development/test", raw)
+	}
+	return scheme + "://" + strings.ToLower(u.Host), nil
+}
+
+func isLoopbackHostname(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Zone() == "" && ip.IsLoopback()
 }

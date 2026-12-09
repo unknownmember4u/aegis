@@ -63,24 +63,43 @@ func (s IssuedSession) MarshalJSON() ([]byte, error) {
 // SessionManager coordinates credential verification, session creation,
 // active-session validation, and revocation using store.AuthStore.
 type SessionManager struct {
-	store store.AuthStore
-	ttl   time.Duration
-	now   func() time.Time
+	store  store.AuthStore
+	hasher *PasswordHasher
+	ttl    time.Duration
+	now    func() time.Time
 }
 
-// NewSessionManager constructs a SessionManager backed by st with the given session TTL.
+// NewSessionManager constructs a SessionManager backed by st with the given session TTL
+// and the default bounded PasswordHasher.
 func NewSessionManager(st store.AuthStore, ttl time.Duration) (*SessionManager, error) {
+	return NewSessionManagerWithHasher(st, ttl, defaultPasswordHasher)
+}
+
+// NewSessionManagerWithHasher constructs a SessionManager backed by st, ttl, and hasher.
+func NewSessionManagerWithHasher(st store.AuthStore, ttl time.Duration, hasher *PasswordHasher) (*SessionManager, error) {
 	if st == nil {
 		return nil, errors.New("session manager requires non-nil AuthStore")
 	}
 	if ttl <= 0 {
 		return nil, errors.New("session TTL must be positive")
 	}
+	if hasher == nil {
+		return nil, errors.New("session manager requires non-nil PasswordHasher")
+	}
 	return &SessionManager{
-		store: st,
-		ttl:   ttl,
-		now:   func() time.Time { return time.Now().UTC() },
+		store:  st,
+		hasher: hasher,
+		ttl:    ttl,
+		now:    func() time.Time { return time.Now().UTC() },
 	}, nil
+}
+
+// TTL returns the configured session lifetime.
+func (m *SessionManager) TTL() time.Duration {
+	if m == nil {
+		return 0
+	}
+	return m.ttl
 }
 
 // AuthenticateCredentials verifies email and password with constant-time Argon2id
@@ -93,7 +112,7 @@ func (m *SessionManager) AuthenticateCredentials(ctx context.Context, email, pas
 		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidInput) {
 			// Equalize work when account does not exist or email is malformed.
 			if len(password) > 0 && len(password) <= MaxPasswordLength {
-				if _, dummyErr := VerifyPasswordContext(ctx, password, DummyPasswordHash()); errors.Is(dummyErr, ErrAuthBusy) {
+				if _, dummyErr := m.hasher.Verify(ctx, password, DummyPasswordHash()); errors.Is(dummyErr, ErrAuthBusy) {
 					return store.User{}, dummyErr
 				}
 			}
@@ -105,7 +124,7 @@ func (m *SessionManager) AuthenticateCredentials(ctx context.Context, email, pas
 		return store.User{}, fmt.Errorf("lookup user for authentication: %w", err)
 	}
 
-	ok, verErr := VerifyPasswordContext(ctx, password, user.PasswordHash)
+	ok, verErr := m.hasher.Verify(ctx, password, user.PasswordHash)
 	if verErr != nil {
 		if errors.Is(verErr, ErrPasswordInvalid) {
 			if auditErr := m.recordFailedLogin(ctx, &user.ID, "invalid_credentials", correlationID); auditErr != nil {

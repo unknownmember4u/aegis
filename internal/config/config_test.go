@@ -254,10 +254,14 @@ func TestLoadControlPlane_AuthAndRateLimitConfig(t *testing.T) {
 	if cfg.AuthRateLimit != auth.DefaultRateLimiterConfig() {
 		t.Errorf("AuthRateLimit = %+v, want defaults %+v", cfg.AuthRateLimit, auth.DefaultRateLimiterConfig())
 	}
+	if len(cfg.TrustedOrigins) != 1 || cfg.TrustedOrigins[0] != "http://127.0.0.1:8080" {
+		t.Errorf("TrustedOrigins default = %v, want [http://127.0.0.1:8080]", cfg.TrustedOrigins)
+	}
 
 	prodCfg, err := LoadControlPlane(mapLookup(map[string]string{
 		"AEGIS_ENV":                          "production",
 		"AEGIS_DATABASE_URL":                 "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+		"AEGIS_TRUSTED_ORIGINS":              "https://console.aegis.example, https://ops.aegis.example:8443",
 		"AEGIS_AUTH_SESSION_TTL":             "4h",
 		"AEGIS_AUTH_RATE_LIMIT_IP_MAX":       "30",
 		"AEGIS_AUTH_RATE_LIMIT_IP_WINDOW":    "2m",
@@ -277,6 +281,9 @@ func TestLoadControlPlane_AuthAndRateLimitConfig(t *testing.T) {
 	if prodCfg.AuthSessionTTL != 4*time.Hour || prodCfg.AuthRateLimit.IPMaxAttempts != 30 || prodCfg.AuthRateLimit.EmailMaxAttempts != 3 || prodCfg.AuthRateLimit.MaxEntries != 5000 {
 		t.Fatalf("unexpected parsed auth config: %+v", prodCfg)
 	}
+	if len(prodCfg.TrustedOrigins) != 2 || prodCfg.TrustedOrigins[0] != "https://console.aegis.example" || prodCfg.TrustedOrigins[1] != "https://ops.aegis.example:8443" {
+		t.Fatalf("unexpected TrustedOrigins: %v", prodCfg.TrustedOrigins)
+	}
 
 	invalidCases := []struct {
 		name    string
@@ -288,9 +295,45 @@ func TestLoadControlPlane_AuthAndRateLimitConfig(t *testing.T) {
 			env: map[string]string{
 				"AEGIS_ENV":                "production",
 				"AEGIS_DATABASE_URL":       "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+				"AEGIS_TRUSTED_ORIGINS":    "https://console.aegis.example",
 				"AEGIS_AUTH_COOKIE_SECURE": "false",
 			},
 			wantSub: "AEGIS_AUTH_COOKIE_SECURE must be true in production",
+		},
+		{
+			name: "missing trusted origins in production",
+			env: map[string]string{
+				"AEGIS_ENV":          "production",
+				"AEGIS_DATABASE_URL": "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+			},
+			wantSub: "AEGIS_TRUSTED_ORIGINS",
+		},
+		{
+			name: "http trusted origin rejected in staging",
+			env: map[string]string{
+				"AEGIS_ENV":             "staging",
+				"AEGIS_DATABASE_URL":    "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+				"AEGIS_TRUSTED_ORIGINS": "http://staging.aegis.example",
+			},
+			wantSub: "must use https scheme",
+		},
+		{
+			name: "non-loopback trusted origin rejected in development",
+			env: map[string]string{
+				"AEGIS_ENV":             "development",
+				"AEGIS_DATABASE_URL":    "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+				"AEGIS_TRUSTED_ORIGINS": "http://192.168.1.50:8080",
+			},
+			wantSub: "must be loopback-only",
+		},
+		{
+			name: "origin with path rejected",
+			env: map[string]string{
+				"AEGIS_ENV":             "development",
+				"AEGIS_DATABASE_URL":    "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+				"AEGIS_TRUSTED_ORIGINS": "http://127.0.0.1:3000/app",
+			},
+			wantSub: "must not contain userinfo, path, query, or fragment",
 		},
 		{
 			name: "session ttl too short",
