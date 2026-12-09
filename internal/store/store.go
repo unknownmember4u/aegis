@@ -54,7 +54,7 @@ type CreateEnvironmentInput struct {
 type AuditEntry struct {
 	ID            uuid.UUID       `json:"id"`
 	OccurredAt    time.Time       `json:"occurred_at"`
-	EnvironmentID uuid.UUID       `json:"environment_id"`
+	EnvironmentID *uuid.UUID      `json:"environment_id"`
 	ActorUserID   *uuid.UUID      `json:"actor_user_id"`
 	EventType     string          `json:"event_type"`
 	TargetType    *string         `json:"target_type"`
@@ -68,11 +68,12 @@ type AuditEntry struct {
 
 // AuditFilter controls pagination and filtering for audit queries.
 type AuditFilter struct {
-	EnvironmentID *uuid.UUID
-	EventType     string
-	Outcome       string
-	Limit         int
-	Offset        int
+	EnvironmentID      *uuid.UUID
+	AccessibleByUserID *uuid.UUID
+	EventType          string
+	Outcome            string
+	Limit              int
+	Offset             int
 }
 
 // Store exposes application persistence operations without leaking database internals.
@@ -240,43 +241,21 @@ func (d *DB) CreateEnvironment(ctx context.Context, input CreateEnvironmentInput
 			return mapPGError("insert environment", err)
 		}
 
-		details, err := json.Marshal(map[string]string{
-			"name":      env.Name,
-			"slug":      env.Slug,
-			"auth_mode": "development_unauthenticated",
-		})
-		if err != nil {
-			return fmt.Errorf("marshal environment audit details: %w", err)
-		}
-
-		var corrID any
-		if input.CorrelationID != nil {
-			corrID = *input.CorrelationID
-		}
-
-		const insertAudit = `
-			INSERT INTO audit_entries (
-				environment_id,
-				event_type,
-				target_type,
-				target_id,
-				outcome,
-				correlation_id,
-				details
-			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
-		`
-		if _, err := tx.ExecContext(
-			ctx,
-			insertAudit,
-			env.ID,
-			"environment.created",
-			"environment",
-			env.ID.String(),
-			"success",
-			corrID,
-			string(details),
-		); err != nil {
+		targetType := "environment"
+		targetID := env.ID.String()
+		if _, err := appendAuditEntryTx(ctx, tx, AuditEntryInput{
+			EnvironmentID: &env.ID,
+			EventType:     "environment.created",
+			TargetType:    &targetType,
+			TargetID:      &targetID,
+			Outcome:       AuditOutcomeSuccess,
+			CorrelationID: input.CorrelationID,
+			Details: map[string]any{
+				"name":      env.Name,
+				"slug":      env.Slug,
+				"auth_mode": "development_unauthenticated",
+			},
+		}); err != nil {
 			return fmt.Errorf("append environment creation audit entry: %w", err)
 		}
 		return nil
@@ -324,6 +303,10 @@ func (d *DB) ListAuditEntries(ctx context.Context, filter AuditFilter) ([]AuditE
 	if filter.EnvironmentID != nil {
 		args = append(args, *filter.EnvironmentID)
 		conditions = append(conditions, fmt.Sprintf("environment_id = $%d", len(args)))
+	}
+	if filter.AccessibleByUserID != nil {
+		args = append(args, *filter.AccessibleByUserID)
+		conditions = append(conditions, fmt.Sprintf("environment_id IN (SELECT environment_id FROM environment_memberships WHERE user_id = $%d)", len(args)))
 	}
 	if et := strings.TrimSpace(filter.EventType); et != "" {
 		args = append(args, et)
@@ -377,47 +360,10 @@ func (d *DB) ListAuditEntries(ctx context.Context, filter AuditFilter) ([]AuditE
 
 	items := make([]AuditEntry, 0)
 	for rows.Next() {
-		var entry AuditEntry
-		var actorID, corrID uuid.NullUUID
-		var targetType, targetID sql.NullString
-		var detailsBytes, prevHash, entryHash []byte
-
-		if err := rows.Scan(
-			&entry.ID,
-			&entry.OccurredAt,
-			&entry.EnvironmentID,
-			&actorID,
-			&entry.EventType,
-			&targetType,
-			&targetID,
-			&entry.Outcome,
-			&corrID,
-			&detailsBytes,
-			&prevHash,
-			&entryHash,
-		); err != nil {
+		entry, err := scanAuditEntry(rows)
+		if err != nil {
 			return nil, 0, fmt.Errorf("scan audit entry: %w", err)
 		}
-
-		if actorID.Valid {
-			id := actorID.UUID
-			entry.ActorUserID = &id
-		}
-		if corrID.Valid {
-			id := corrID.UUID
-			entry.CorrelationID = &id
-		}
-		if targetType.Valid {
-			v := targetType.String
-			entry.TargetType = &v
-		}
-		if targetID.Valid {
-			v := targetID.String
-			entry.TargetID = &v
-		}
-		entry.Details = json.RawMessage(detailsBytes)
-		entry.PreviousHash = hex.EncodeToString(prevHash)
-		entry.EntryHash = hex.EncodeToString(entryHash)
 		items = append(items, entry)
 	}
 	if err := rows.Err(); err != nil {
@@ -426,12 +372,67 @@ func (d *DB) ListAuditEntries(ctx context.Context, filter AuditFilter) ([]AuditE
 	return items, total, nil
 }
 
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanAuditEntry(s rowScanner) (AuditEntry, error) {
+	var entry AuditEntry
+	var envID, actorID, corrID uuid.NullUUID
+	var targetType, targetID sql.NullString
+	var detailsBytes, prevHash, entryHash []byte
+
+	if err := s.Scan(
+		&entry.ID,
+		&entry.OccurredAt,
+		&envID,
+		&actorID,
+		&entry.EventType,
+		&targetType,
+		&targetID,
+		&entry.Outcome,
+		&corrID,
+		&detailsBytes,
+		&prevHash,
+		&entryHash,
+	); err != nil {
+		return AuditEntry{}, err
+	}
+
+	if envID.Valid {
+		id := envID.UUID
+		entry.EnvironmentID = &id
+	}
+	if actorID.Valid {
+		id := actorID.UUID
+		entry.ActorUserID = &id
+	}
+	if corrID.Valid {
+		id := corrID.UUID
+		entry.CorrelationID = &id
+	}
+	if targetType.Valid {
+		v := targetType.String
+		entry.TargetType = &v
+	}
+	if targetID.Valid {
+		v := targetID.String
+		entry.TargetID = &v
+	}
+	entry.Details = json.RawMessage(detailsBytes)
+	entry.PreviousHash = hex.EncodeToString(prevHash)
+	entry.EntryHash = hex.EncodeToString(entryHash)
+	return entry, nil
+}
+
 func mapPGError(op string, err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		switch pgErr.Code {
 		case "23505":
 			return fmt.Errorf("%s: %w", op, ErrConflict)
+		case "23503":
+			return fmt.Errorf("%s: %w", op, ErrNotFound)
 		case "23514", "22P02":
 			return fmt.Errorf("%s: %w", op, ErrInvalidInput)
 		}
