@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/unknownmember4u/aegis/internal/auth"
 )
 
 const (
@@ -31,16 +32,20 @@ const (
 
 // ControlPlaneConfig holds validated runtime configuration for the control plane.
 type ControlPlaneConfig struct {
-	Env             string
-	HTTPAddr        string
-	DatabaseURL     string
-	LogLevel        slog.Level
-	LogLevelName    string
-	ShutdownTimeout time.Duration
-	Version         string
-	DBMaxOpenConns  int
-	DBMaxIdleConns  int
-	DBConnLifetime  time.Duration
+	Env                     string
+	HTTPAddr                string
+	DatabaseURL             string
+	LogLevel                slog.Level
+	LogLevelName            string
+	ShutdownTimeout         time.Duration
+	Version                 string
+	DBMaxOpenConns          int
+	DBMaxIdleConns          int
+	DBConnLifetime          time.Duration
+	AuthSessionTTL          time.Duration
+	AuthCookieSecure        bool
+	AuthArgon2MaxConcurrent int
+	AuthRateLimit           auth.RateLimiterConfig
 }
 
 // LogValue redacts sensitive credentials when logged with slog.
@@ -55,6 +60,14 @@ func (c ControlPlaneConfig) LogValue() slog.Value {
 		slog.Int("db_max_open_conns", c.DBMaxOpenConns),
 		slog.Int("db_max_idle_conns", c.DBMaxIdleConns),
 		slog.Duration("db_conn_max_lifetime", c.DBConnLifetime),
+		slog.Duration("auth_session_ttl", c.AuthSessionTTL),
+		slog.Bool("auth_cookie_secure", c.AuthCookieSecure),
+		slog.Int("auth_argon2_max_concurrent", c.AuthArgon2MaxConcurrent),
+		slog.Int("auth_rate_limit_ip_max", c.AuthRateLimit.IPMaxAttempts),
+		slog.Duration("auth_rate_limit_ip_window", c.AuthRateLimit.IPWindow),
+		slog.Int("auth_rate_limit_email_max", c.AuthRateLimit.EmailMaxAttempts),
+		slog.Duration("auth_rate_limit_email_window", c.AuthRateLimit.EmailWindow),
+		slog.Int("auth_rate_limit_max_entries", c.AuthRateLimit.MaxEntries),
 	)
 }
 
@@ -145,21 +158,69 @@ func LoadControlPlane(lookup func(string) (string, bool)) (ControlPlaneConfig, e
 		errs = append(errs, fmt.Errorf("AEGIS_DB_CONN_MAX_LIFETIME: %w", err))
 	}
 
+	sessionTTL, err := parseDurationOrDefault(lookup, "AEGIS_AUTH_SESSION_TTL", auth.DefaultSessionTTL)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("AEGIS_AUTH_SESSION_TTL: %w", err))
+	} else if sessionTTL < time.Minute || sessionTTL > 30*24*time.Hour {
+		errs = append(errs, fmt.Errorf("AEGIS_AUTH_SESSION_TTL (%s) must be between 1m and 720h", sessionTTL))
+	}
+
+	defaultCookieSecure := env == "production" || env == "staging"
+	cookieSecure, err := parseBoolOrDefault(lookup, "AEGIS_AUTH_COOKIE_SECURE", defaultCookieSecure)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("AEGIS_AUTH_COOKIE_SECURE: %w", err))
+	} else if env == "production" && !cookieSecure {
+		errs = append(errs, errors.New("AEGIS_AUTH_COOKIE_SECURE must be true in production"))
+	}
+
+	argon2MaxConcurrent, err := parsePositiveIntOrDefault(lookup, "AEGIS_AUTH_ARGON2_MAX_CONCURRENT", auth.DefaultArgon2MaxConcurrent)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("AEGIS_AUTH_ARGON2_MAX_CONCURRENT: %w", err))
+	} else if err := auth.ValidateArgon2MaxConcurrent(argon2MaxConcurrent); err != nil {
+		errs = append(errs, fmt.Errorf("AEGIS_AUTH_ARGON2_MAX_CONCURRENT: %w", err))
+	}
+
+	rateCfg := auth.DefaultRateLimiterConfig()
+	if rateCfg.IPMaxAttempts, err = parsePositiveIntOrDefault(lookup, "AEGIS_AUTH_RATE_LIMIT_IP_MAX", rateCfg.IPMaxAttempts); err != nil {
+		errs = append(errs, fmt.Errorf("AEGIS_AUTH_RATE_LIMIT_IP_MAX: %w", err))
+	}
+	if rateCfg.IPWindow, err = parseDurationOrDefault(lookup, "AEGIS_AUTH_RATE_LIMIT_IP_WINDOW", rateCfg.IPWindow); err != nil {
+		errs = append(errs, fmt.Errorf("AEGIS_AUTH_RATE_LIMIT_IP_WINDOW: %w", err))
+	}
+	if rateCfg.EmailMaxAttempts, err = parsePositiveIntOrDefault(lookup, "AEGIS_AUTH_RATE_LIMIT_EMAIL_MAX", rateCfg.EmailMaxAttempts); err != nil {
+		errs = append(errs, fmt.Errorf("AEGIS_AUTH_RATE_LIMIT_EMAIL_MAX: %w", err))
+	}
+	if rateCfg.EmailWindow, err = parseDurationOrDefault(lookup, "AEGIS_AUTH_RATE_LIMIT_EMAIL_WINDOW", rateCfg.EmailWindow); err != nil {
+		errs = append(errs, fmt.Errorf("AEGIS_AUTH_RATE_LIMIT_EMAIL_WINDOW: %w", err))
+	}
+	if rateCfg.MaxEntries, err = parsePositiveIntOrDefault(lookup, "AEGIS_AUTH_RATE_LIMIT_MAX_ENTRIES", rateCfg.MaxEntries); err != nil {
+		errs = append(errs, fmt.Errorf("AEGIS_AUTH_RATE_LIMIT_MAX_ENTRIES: %w", err))
+	} else if rateCfg.MaxEntries < 100 {
+		errs = append(errs, fmt.Errorf("AEGIS_AUTH_RATE_LIMIT_MAX_ENTRIES (%d) must be at least 100", rateCfg.MaxEntries))
+	}
+	if err := rateCfg.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("auth rate limit configuration: %w", err))
+	}
+
 	if len(errs) > 0 {
 		return ControlPlaneConfig{}, errors.Join(errs...)
 	}
 
 	return ControlPlaneConfig{
-		Env:             env,
-		HTTPAddr:        httpAddr,
-		DatabaseURL:     dbURL,
-		LogLevel:        logLevel,
-		LogLevelName:    logLevelName,
-		ShutdownTimeout: shutdownTimeout,
-		Version:         version,
-		DBMaxOpenConns:  maxOpen,
-		DBMaxIdleConns:  maxIdle,
-		DBConnLifetime:  connLifetime,
+		Env:                     env,
+		HTTPAddr:                httpAddr,
+		DatabaseURL:             dbURL,
+		LogLevel:                logLevel,
+		LogLevelName:            logLevelName,
+		ShutdownTimeout:         shutdownTimeout,
+		Version:                 version,
+		DBMaxOpenConns:          maxOpen,
+		DBMaxIdleConns:          maxIdle,
+		DBConnLifetime:          connLifetime,
+		AuthSessionTTL:          sessionTTL,
+		AuthCookieSecure:        cookieSecure,
+		AuthArgon2MaxConcurrent: argon2MaxConcurrent,
+		AuthRateLimit:           rateCfg,
 	}, nil
 }
 
@@ -418,4 +479,16 @@ func parsePositiveIntOrDefault(lookup func(string) (string, bool), key string, f
 		return 0, fmt.Errorf("must be a positive integer, got %q", val)
 	}
 	return n, nil
+}
+
+func parseBoolOrDefault(lookup func(string) (string, bool), key string, fallback bool) (bool, error) {
+	val, ok := lookup(key)
+	if !ok || strings.TrimSpace(val) == "" {
+		return fallback, nil
+	}
+	b, err := strconv.ParseBool(strings.TrimSpace(val))
+	if err != nil {
+		return false, fmt.Errorf("must be a boolean (true or false), got %q", val)
+	}
+	return b, nil
 }

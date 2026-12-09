@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/unknownmember4u/aegis/internal/auth"
 )
 
 func mapLookup(values map[string]string) func(string) (string, bool) {
@@ -231,6 +233,111 @@ func TestValidateHTTPBindAddr(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantSub) {
 				t.Fatalf("ValidateHTTPBindAddr(%q) error = %q, want substring %q", tc.addr, err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestLoadControlPlane_AuthAndRateLimitConfig(t *testing.T) {
+	cfg, err := LoadControlPlane(mapLookup(map[string]string{
+		"AEGIS_DATABASE_URL": "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected default error: %v", err)
+	}
+	if cfg.AuthSessionTTL != auth.DefaultSessionTTL {
+		t.Errorf("AuthSessionTTL = %v, want %v", cfg.AuthSessionTTL, auth.DefaultSessionTTL)
+	}
+	if cfg.AuthCookieSecure {
+		t.Error("AuthCookieSecure in development should default to false")
+	}
+	if cfg.AuthRateLimit != auth.DefaultRateLimiterConfig() {
+		t.Errorf("AuthRateLimit = %+v, want defaults %+v", cfg.AuthRateLimit, auth.DefaultRateLimiterConfig())
+	}
+
+	prodCfg, err := LoadControlPlane(mapLookup(map[string]string{
+		"AEGIS_ENV":                          "production",
+		"AEGIS_DATABASE_URL":                 "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+		"AEGIS_AUTH_SESSION_TTL":             "4h",
+		"AEGIS_AUTH_RATE_LIMIT_IP_MAX":       "30",
+		"AEGIS_AUTH_RATE_LIMIT_IP_WINDOW":    "2m",
+		"AEGIS_AUTH_RATE_LIMIT_EMAIL_MAX":    "3",
+		"AEGIS_AUTH_RATE_LIMIT_EMAIL_WINDOW": "10m",
+		"AEGIS_AUTH_RATE_LIMIT_MAX_ENTRIES":  "5000",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected production config error: %v", err)
+	}
+	if !prodCfg.AuthCookieSecure {
+		t.Error("AuthCookieSecure in production must default to true")
+	}
+	if prodCfg.AuthArgon2MaxConcurrent != auth.DefaultArgon2MaxConcurrent {
+		t.Errorf("AuthArgon2MaxConcurrent = %d, want %d", prodCfg.AuthArgon2MaxConcurrent, auth.DefaultArgon2MaxConcurrent)
+	}
+	if prodCfg.AuthSessionTTL != 4*time.Hour || prodCfg.AuthRateLimit.IPMaxAttempts != 30 || prodCfg.AuthRateLimit.EmailMaxAttempts != 3 || prodCfg.AuthRateLimit.MaxEntries != 5000 {
+		t.Fatalf("unexpected parsed auth config: %+v", prodCfg)
+	}
+
+	invalidCases := []struct {
+		name    string
+		env     map[string]string
+		wantSub string
+	}{
+		{
+			name: "insecure cookie rejected in production",
+			env: map[string]string{
+				"AEGIS_ENV":                "production",
+				"AEGIS_DATABASE_URL":       "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+				"AEGIS_AUTH_COOKIE_SECURE": "false",
+			},
+			wantSub: "AEGIS_AUTH_COOKIE_SECURE must be true in production",
+		},
+		{
+			name: "session ttl too short",
+			env: map[string]string{
+				"AEGIS_DATABASE_URL":     "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+				"AEGIS_AUTH_SESSION_TTL": "10s",
+			},
+			wantSub: "AEGIS_AUTH_SESSION_TTL",
+		},
+		{
+			name: "argon2 concurrency out of bounds",
+			env: map[string]string{
+				"AEGIS_DATABASE_URL":               "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+				"AEGIS_AUTH_ARGON2_MAX_CONCURRENT": "99",
+			},
+			wantSub: "AEGIS_AUTH_ARGON2_MAX_CONCURRENT",
+		},
+		{
+			name: "rate limit ip window sub-second rejected",
+			env: map[string]string{
+				"AEGIS_DATABASE_URL":              "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+				"AEGIS_AUTH_RATE_LIMIT_IP_WINDOW": "100ms",
+			},
+			wantSub: "ip window",
+		},
+		{
+			name: "rate limit max entries below minimum",
+			env: map[string]string{
+				"AEGIS_DATABASE_URL":                "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+				"AEGIS_AUTH_RATE_LIMIT_MAX_ENTRIES": "10",
+			},
+			wantSub: "AEGIS_AUTH_RATE_LIMIT_MAX_ENTRIES",
+		},
+		{
+			name: "rate limit email max invalid",
+			env: map[string]string{
+				"AEGIS_DATABASE_URL":              "postgres://aegis_app:secret@127.0.0.1:5432/aegis",
+				"AEGIS_AUTH_RATE_LIMIT_EMAIL_MAX": "0",
+			},
+			wantSub: "AEGIS_AUTH_RATE_LIMIT_EMAIL_MAX",
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadControlPlane(mapLookup(tc.env))
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantSub, err)
 			}
 		})
 	}
