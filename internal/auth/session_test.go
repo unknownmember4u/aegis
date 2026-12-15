@@ -69,6 +69,10 @@ func (s *stubAuthStore) UpdateUserStatus(ctx context.Context, input store.Update
 	return store.User{}, errors.New("not implemented in stub")
 }
 
+func (s *stubAuthStore) UpdateUserOrgRole(ctx context.Context, input store.UpdateUserOrgRoleInput) (store.User, error) {
+	return store.User{}, errors.New("not implemented in stub")
+}
+
 func (s *stubAuthStore) CreateSession(ctx context.Context, input store.CreateSessionInput) (store.Session, error) {
 	if s.createSessErr != nil {
 		return store.Session{}, s.createSessErr

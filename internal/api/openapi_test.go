@@ -31,18 +31,22 @@ func TestOpenAPIContractValid(t *testing.T) {
 	}
 
 	expectedPaths := map[string][]string{
-		"/health/live":                          {"get"},
-		"/health/ready":                         {"get"},
-		"/api/v1/auth/csrf":                     {"get"},
-		"/api/v1/auth/bootstrap":                {"post"},
-		"/api/v1/auth/login":                    {"post"},
-		"/api/v1/auth/logout":                   {"post"},
-		"/api/v1/auth/me":                       {"get"},
-		"/api/v1/version":                       {"get"},
-		"/api/v1/environments":                  {"get", "post"},
-		"/api/v1/environments/{environment_id}": {"get"},
-		"/api/v1/audit":                         {"get"},
-		"/api/v1/audit/verify":                  {"get"},
+		"/health/live":                                      {"get"},
+		"/health/ready":                                     {"get"},
+		"/api/v1/auth/csrf":                                 {"get"},
+		"/api/v1/auth/bootstrap":                            {"post"},
+		"/api/v1/auth/login":                                {"post"},
+		"/api/v1/auth/logout":                               {"post"},
+		"/api/v1/auth/me":                                   {"get"},
+		"/api/v1/version":                                   {"get"},
+		"/api/v1/users":                                     {"post"},
+		"/api/v1/users/{user_id}/org-role":                  {"put"},
+		"/api/v1/environments":                              {"get", "post"},
+		"/api/v1/environments/{environment_id}":             {"get"},
+		"/api/v1/environments/{environment_id}/memberships": {"get"},
+		"/api/v1/environments/{environment_id}/memberships/{user_id}": {"get", "put", "delete"},
+		"/api/v1/audit":        {"get"},
+		"/api/v1/audit/verify": {"get"},
 	}
 
 	for path, methods := range expectedPaths {

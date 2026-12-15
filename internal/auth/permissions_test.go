@@ -14,50 +14,38 @@ func TestRolePermissionMatrix(t *testing.T) {
 		store.RoleViewer: {
 			PermEnvironmentRead:  true,
 			PermAuditRead:        true,
-			PermAuditVerify:      true,
 			PermActionPropose:    false,
 			PermActionExecute:    false,
 			PermActionApprove:    false,
 			PermEnvironmentAdmin: false,
 			PermMembershipManage: false,
-			PermUserProvision:    false,
-			PermEnrolmentManage:  false,
 		},
 		store.RoleOperator: {
 			PermEnvironmentRead:  true,
 			PermAuditRead:        true,
-			PermAuditVerify:      true,
 			PermActionPropose:    true,
 			PermActionExecute:    true,
 			PermActionApprove:    false, // separation of duties
 			PermEnvironmentAdmin: false,
 			PermMembershipManage: false,
-			PermUserProvision:    false,
-			PermEnrolmentManage:  false,
 		},
 		store.RoleApprover: {
 			PermEnvironmentRead:  true,
 			PermAuditRead:        true,
-			PermAuditVerify:      true,
 			PermActionPropose:    false, // separation of duties
 			PermActionExecute:    false, // separation of duties
 			PermActionApprove:    true,
 			PermEnvironmentAdmin: false,
 			PermMembershipManage: false,
-			PermUserProvision:    false,
-			PermEnrolmentManage:  false,
 		},
 		store.RoleAdmin: {
 			PermEnvironmentRead:  true,
 			PermAuditRead:        true,
-			PermAuditVerify:      true,
 			PermActionPropose:    true,
 			PermActionExecute:    true,
 			PermActionApprove:    true,
 			PermEnvironmentAdmin: true,
 			PermMembershipManage: true,
-			PermUserProvision:    true,
-			PermEnrolmentManage:  true,
 		},
 	}
 
@@ -77,7 +65,7 @@ func TestRolePermissionMatrix(t *testing.T) {
 	}
 
 	// Unknown roles and unknown permissions must fail closed.
-	for _, badRole := range []string{"", "superadmin", "owner", "ADMIN"} {
+	for _, badRole := range []string{"", "superadmin", "owner", "ADMIN", "org_admin"} {
 		for _, perm := range allPerms {
 			if RoleHasPermission(badRole, perm) {
 				t.Fatalf("unknown role %q unexpectedly granted %q", badRole, perm)
@@ -85,10 +73,53 @@ func TestRolePermissionMatrix(t *testing.T) {
 		}
 	}
 	for _, role := range []string{store.RoleViewer, store.RoleOperator, store.RoleApprover, store.RoleAdmin} {
-		for _, badPerm := range []Permission{"", "shell:exec", "environment:delete", "unknown:perm"} {
+		for _, badPerm := range []Permission{"", "shell:exec", "environment:delete", "audit:verify", "user:provision", "unknown:perm"} {
 			if RoleHasPermission(role, badPerm) {
-				t.Fatalf("role %q unexpectedly granted unknown perm %q", role, badPerm)
+				t.Fatalf("role %q unexpectedly granted unknown/non-env perm %q", role, badPerm)
 			}
+		}
+	}
+}
+
+func TestOrgRolePermissionMatrix(t *testing.T) {
+	expected := map[string]map[OrgPermission]bool{
+		store.OrgRoleMember: {
+			PermOrgEnvironmentCreate: false,
+			PermOrgUserProvision:     false,
+			PermOrgAuditVerify:       false,
+			PermOrgUserManageRoles:   false,
+		},
+		store.OrgRoleAdmin: {
+			PermOrgEnvironmentCreate: true,
+			PermOrgUserProvision:     true,
+			PermOrgAuditVerify:       true,
+			PermOrgUserManageRoles:   true,
+		},
+	}
+
+	allOrgPerms := AllOrgPermissions()
+	for role, matrix := range expected {
+		if len(matrix) != len(allOrgPerms) {
+			t.Fatalf("org role %q matrix length %d != AllOrgPermissions %d", role, len(matrix), len(allOrgPerms))
+		}
+		for _, perm := range allOrgPerms {
+			want := matrix[perm]
+			if got := OrgRoleHasPermission(role, perm); got != want {
+				t.Fatalf("OrgRoleHasPermission(%q, %q) = %v, want %v", role, perm, got, want)
+			}
+		}
+	}
+
+	for _, badRole := range []string{"", "admin", "viewer", "superadmin"} {
+		for _, perm := range allOrgPerms {
+			if OrgRoleHasPermission(badRole, perm) {
+				t.Fatalf("invalid org role %q unexpectedly granted %q", badRole, perm)
+			}
+		}
+	}
+	for _, role := range []string{store.OrgRoleMember, store.OrgRoleAdmin} {
+		if OrgRoleHasPermission(role, OrgPermission("unknown:org")) {
+			t.Fatalf("org role %q granted unknown permission", role)
 		}
 	}
 }
@@ -127,6 +158,9 @@ func (s *stubRBACStore) HasAnyMembership(ctx context.Context, userID uuid.UUID) 
 func (s *stubRBACStore) ListEnvironmentMemberships(ctx context.Context, environmentID uuid.UUID, limit, offset int) ([]store.EnvironmentMembershipDetail, int, error) {
 	return nil, 0, nil
 }
+func (s *stubRBACStore) GetEnvironmentMembershipDetail(ctx context.Context, userID, environmentID uuid.UUID) (store.EnvironmentMembershipDetail, error) {
+	return store.EnvironmentMembershipDetail{}, store.ErrNotFound
+}
 func (s *stubRBACStore) UpsertEnvironmentMembership(ctx context.Context, input store.UpsertMembershipInput) (store.EnvironmentMembership, error) {
 	return store.EnvironmentMembership{}, nil
 }
@@ -140,6 +174,7 @@ func TestAuthorizerEnvironmentIsolationAndFailClosed(t *testing.T) {
 	}
 
 	userA := uuid.New()
+	orgAdminNoEnv := uuid.New()
 	env1 := uuid.New()
 	env2 := uuid.New()
 
@@ -168,6 +203,31 @@ func TestAuthorizerEnvironmentIsolationAndFailClosed(t *testing.T) {
 	// Admin on env1 has zero access on env2 (no global role inheritance).
 	if _, err := authz.AuthorizeEnvironment(ctx, userA, env2, PermEnvironmentRead); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("cross-environment authz error = %v, want ErrForbidden", err)
+	}
+
+	// org_admin does NOT automatically become a member of env1 or env2.
+	if _, err := authz.AuthorizeEnvironment(ctx, orgAdminNoEnv, env1, PermEnvironmentRead); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("org_admin without membership got env access: %v", err)
+	}
+
+	// Environment admin with org_role=member has zero organization permissions.
+	envAdminUser := store.User{ID: userA, Status: store.UserStatusActive, OrgRole: store.OrgRoleMember}
+	for _, orgPerm := range AllOrgPermissions() {
+		if err := authz.AuthorizeOrg(ctx, envAdminUser, orgPerm); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("member user unexpectedly granted org perm %q: %v", orgPerm, err)
+		}
+	}
+
+	// Active org_admin has org permissions; disabled org_admin fails closed.
+	orgAdminUser := store.User{ID: orgAdminNoEnv, Status: store.UserStatusActive, OrgRole: store.OrgRoleAdmin}
+	for _, orgPerm := range AllOrgPermissions() {
+		if err := authz.AuthorizeOrg(ctx, orgAdminUser, orgPerm); err != nil {
+			t.Fatalf("active org_admin denied %q: %v", orgPerm, err)
+		}
+	}
+	disabledOrgAdmin := store.User{ID: orgAdminNoEnv, Status: store.UserStatusDisabled, OrgRole: store.OrgRoleAdmin}
+	if err := authz.AuthorizeOrg(ctx, disabledOrgAdmin, PermOrgEnvironmentCreate); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("disabled org_admin granted org perm: %v", err)
 	}
 
 	// Disabled environment fails closed even for admin.

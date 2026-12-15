@@ -473,7 +473,7 @@ func TestDatabaseFailuresFailClosedAndEnvironmentCreatePolicy(t *testing.T) {
 	h := newTestHandler(t, st, nil, nil)
 	csrfCookie, csrfToken := fetchCSRF(t, h)
 
-	// Non-admin viewer cannot create environment -> 403 + authz.denied audit entry.
+	// Non-org-admin viewer cannot create environment -> 403 + authorization.denied audit entry.
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/environments", strings.NewReader(`{"name":"Illegal","slug":"illegal"}`))
 	req.Header.Set("Origin", testTrustedOrigin)
 	req.Header.Set(csrfHeaderName, csrfToken)
@@ -484,8 +484,8 @@ func TestDatabaseFailuresFailClosedAndEnvironmentCreatePolicy(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("viewer POST /environments = %d, want 403", rec.Code)
 	}
-	if len(st.auditEntries) == 0 || st.auditEntries[len(st.auditEntries)-1].EventType != "authz.denied" {
-		t.Fatalf("expected authz.denied audit entry, got %+v", st.auditEntries)
+	if len(st.auditEntries) == 0 || st.auditEntries[len(st.auditEntries)-1].EventType != "authorization.denied" {
+		t.Fatalf("expected authorization.denied audit entry, got %+v", st.auditEntries)
 	}
 
 	// Database failure during session validation must fail closed (500, never 200).

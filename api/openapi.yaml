@@ -31,7 +31,9 @@ tags:
   - name: Authentication
     description: CSRF initialization, race-safe initial bootstrap, session login/logout, and current principal
   - name: Environments
-    description: Authenticated infrastructure environment management
+    description: Authenticated infrastructure environment and membership management
+  - name: Users
+    description: Organization-level user provisioning and organization-role management
   - name: Audit
     description: Append-only audit log reading and independent chain verification
 
@@ -78,6 +80,14 @@ components:
       in: path
       required: true
       description: Environment UUID.
+      schema:
+        type: string
+        format: uuid
+    UserIDParam:
+      name: user_id
+      in: path
+      required: true
+      description: User UUID.
       schema:
         type: string
         format: uuid
@@ -134,6 +144,7 @@ components:
         - id
         - email
         - status
+        - org_role
         - created_at
         - updated_at
       properties:
@@ -146,6 +157,9 @@ components:
         status:
           type: string
           enum: [active, disabled]
+        org_role:
+          type: string
+          enum: [member, org_admin]
         created_at:
           type: string
           format: date-time
@@ -237,6 +251,109 @@ components:
         created_at:
           type: string
           format: date-time
+
+    EnvironmentMembershipDetail:
+      type: object
+      additionalProperties: false
+      required:
+        - user_id
+        - email
+        - user_status
+        - environment_id
+        - role
+        - created_at
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        user_status:
+          type: string
+          enum: [active, disabled]
+        environment_id:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [viewer, operator, approver, admin]
+        created_at:
+          type: string
+          format: date-time
+
+    MembershipListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - total
+        - limit
+        - offset
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnvironmentMembershipDetail"
+        total:
+          type: integer
+          minimum: 0
+        limit:
+          type: integer
+          minimum: 1
+        offset:
+          type: integer
+          minimum: 0
+
+    UpsertMembershipRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - role
+      properties:
+        role:
+          type: string
+          enum: [viewer, operator, approver, admin]
+
+    DeleteMembershipResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum: [deleted]
+
+    CreateUserRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        password:
+          type: string
+          format: password
+          minLength: 12
+          maxLength: 128
+        status:
+          type: string
+          enum: [active, disabled]
+
+    UpdateOrgRoleRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - org_role
+      properties:
+        org_role:
+          type: string
+          enum: [member, org_admin]
 
     BootstrapRequest:
       type: object
@@ -882,7 +999,7 @@ paths:
       operationId: createEnvironment
       tags: [Environments]
       summary: Create an infrastructure environment
-      description: Creates an environment, assigns creator `admin` membership, and appends an audit entry atomically. Requires an authenticated user holding an `admin` role, CSRF token/cookie, and trusted Origin.
+      description: Creates an environment, assigns creator `admin` membership, and appends an audit entry atomically. Requires `organization:environment:create` (`org_admin`), CSRF token/cookie, and trusted Origin.
       security:
         - sessionCookie: []
           csrfCookie: []
@@ -979,6 +1096,339 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
+  /api/v1/environments/{environment_id}/memberships:
+    get:
+      operationId: listEnvironmentMemberships
+      tags: [Environments]
+      summary: List memberships for an environment
+      description: Returns paginated memberships for `environment_id`. Requires environment-scoped `membership:manage` (`admin`) on `environment_id`.
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentIDParam"
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/OffsetParam"
+      responses:
+        "200":
+          description: Paginated environment memberships
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MembershipListResponse"
+        "400":
+          description: Invalid environment UUID or pagination parameters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient permissions for target environment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/environments/{environment_id}/memberships/{user_id}:
+    get:
+      operationId: getEnvironmentMembership
+      tags: [Environments]
+      summary: Get one user's membership in an environment
+      description: Returns the membership for `user_id` in `environment_id`. Requires environment-scoped `membership:manage` (`admin`) on `environment_id`.
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentIDParam"
+        - $ref: "#/components/parameters/UserIDParam"
+      responses:
+        "200":
+          description: Environment membership details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnvironmentMembershipDetail"
+        "400":
+          description: Invalid UUID parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient permissions for target environment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Membership not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+    put:
+      operationId: upsertEnvironmentMembership
+      tags: [Environments]
+      summary: Assign or update an environment membership role
+      description: Assigns or updates `user_id`'s role (`viewer`, `operator`, `approver`, `admin`) in `environment_id` and appends `membership.created` or `membership.role_changed` atomically. Rejects demotion of the last environment admin (`409`). Requires `membership:manage` on `environment_id`, CSRF token/cookie, and trusted Origin.
+      security:
+        - sessionCookie: []
+          csrfCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentIDParam"
+        - $ref: "#/components/parameters/UserIDParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertMembershipRequest"
+      responses:
+        "200":
+          description: Membership assigned or updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnvironmentMembership"
+        "400":
+          description: Invalid UUID, role, or disabled target user
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient permissions or invalid CSRF/Origin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Target user not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Cannot demote the last administrator of an environment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+    delete:
+      operationId: deleteEnvironmentMembership
+      tags: [Environments]
+      summary: Revoke a user's membership in an environment
+      description: Removes `user_id`'s membership from `environment_id` and appends `membership.deleted` atomically. Rejects removal of the last environment admin (`409`). Requires `membership:manage` on `environment_id`, CSRF token/cookie, and trusted Origin.
+      security:
+        - sessionCookie: []
+          csrfCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentIDParam"
+        - $ref: "#/components/parameters/UserIDParam"
+      responses:
+        "200":
+          description: Membership deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteMembershipResponse"
+        "400":
+          description: Invalid UUID parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient permissions or invalid CSRF/Origin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Membership not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Cannot remove the last administrator of an environment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/users:
+    post:
+      operationId: provisionUser
+      tags: [Users]
+      summary: Provision a new local user account
+      description: Controlled post-bootstrap user provisioning creating an account with `org_role=member` and recording `user.provisioned` atomically. Requires `organization:user:provision` (`org_admin`), CSRF token/cookie, and trusted Origin.
+      security:
+        - sessionCookie: []
+          csrfCookie: []
+          csrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateUserRequest"
+      responses:
+        "201":
+          description: User provisioned
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          description: Invalid email, status, or password
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient permissions or invalid CSRF/Origin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Email already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Authentication service unavailable or Argon2id capacity saturated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/users/{user_id}/org-role:
+    put:
+      operationId: updateUserOrgRole
+      tags: [Users]
+      summary: Grant or revoke organization administrator role
+      description: Updates `user_id`'s `org_role` (`member` or `org_admin`) and appends `user.org_role_changed` atomically. Rejects demotion of the last active `org_admin` (`409`). Requires `organization:user:manage_roles` (`org_admin`), CSRF token/cookie, and trusted Origin.
+      security:
+        - sessionCookie: []
+          csrfCookie: []
+          csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/UserIDParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateOrgRoleRequest"
+      responses:
+        "200":
+          description: Organization role updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          description: Invalid UUID, org_role, or disabled target user
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Authentication required or session invalid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: Insufficient permissions or invalid CSRF/Origin
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: User not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Cannot demote the last active organization administrator
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /api/v1/audit:
     get:
       operationId: listAuditEntries
@@ -1051,7 +1501,8 @@ paths:
         Read-only endpoint invoking the independent audit verifier to validate
         canonical SHA-256 entry hashes, predecessor links, genesis uniqueness,
         and chain-head consistency. Never modifies audit records. Requires
-        authentication and an active environment membership.
+        `organization:audit:verify` (`org_admin`) so global chain-head metadata
+        and cross-environment findings are not exposed to environment-scoped users.
       security:
         - sessionCookie: []
       responses:
@@ -1068,7 +1519,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Active environment membership required
+          description: Organization administrator role required
           content:
             application/json:
               schema:

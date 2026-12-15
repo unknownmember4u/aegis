@@ -186,9 +186,15 @@ func NewHandler(deps Deps) http.Handler {
 	apiMux.Handle("POST /api/v1/auth/logout", protect(s.handleLogout))
 	apiMux.Handle("GET /api/v1/auth/me", protect(s.handleMe))
 	apiMux.Handle("GET /api/v1/version", protect(s.handleVersion))
+	apiMux.Handle("POST /api/v1/users", protect(s.handleCreateUser))
+	apiMux.Handle("PUT /api/v1/users/{user_id}/org-role", protect(s.handlePutUserOrgRole))
 	apiMux.Handle("GET /api/v1/environments", protect(s.handleListEnvironments))
 	apiMux.Handle("POST /api/v1/environments", protect(s.handleCreateEnvironment))
 	apiMux.Handle("GET /api/v1/environments/{environment_id}", protect(s.handleGetEnvironment))
+	apiMux.Handle("GET /api/v1/environments/{environment_id}/memberships", protect(s.handleListMemberships))
+	apiMux.Handle("GET /api/v1/environments/{environment_id}/memberships/{user_id}", protect(s.handleGetMembership))
+	apiMux.Handle("PUT /api/v1/environments/{environment_id}/memberships/{user_id}", protect(s.handlePutMembership))
+	apiMux.Handle("DELETE /api/v1/environments/{environment_id}/memberships/{user_id}", protect(s.handleDeleteMembership))
 	apiMux.Handle("GET /api/v1/audit", protect(s.handleListAuditEntries))
 	apiMux.Handle("GET /api/v1/audit/verify", protect(s.handleVerifyAudit))
 	apiMux.Handle("/", protect(func(w http.ResponseWriter, r *http.Request) {
@@ -285,19 +291,17 @@ type createEnvironmentBody struct {
 
 func (s *server) handleCreateEnvironment(w http.ResponseWriter, r *http.Request) {
 	principal, ok := PrincipalFromContext(r.Context())
-	if !ok || s.rbacStore == nil {
+	if !ok || s.authorizer == nil || s.rbacStore == nil {
 		s.writeError(w, r, http.StatusUnauthorized, "unauthenticated", "authentication required")
 		return
 	}
 
-	hasAdmin, err := s.rbacStore.HasAnyAdminMembership(r.Context(), principal.User.ID)
-	if err != nil {
-		s.handleStoreError(w, r, "check environment admin permission", err)
-		return
-	}
-	if !hasAdmin {
-		s.recordAuthzDenied(r.Context(), principal.User.ID, nil, "environment", "", "POST /api/v1/environments", string(auth.PermEnvironmentAdmin))
-		s.writeError(w, r, http.StatusForbidden, "forbidden", "environment administrator role required")
+	if err := s.authorizer.AuthorizeOrg(r.Context(), principal.User, auth.PermOrgEnvironmentCreate); err != nil {
+		if errors.Is(err, auth.ErrForbidden) {
+			s.denyWithAudit(w, r, principal.User.ID, nil, "environment", "", "POST /api/v1/environments", string(auth.PermOrgEnvironmentCreate), "organization administrator role required")
+			return
+		}
+		s.handleStoreError(w, r, "authorize environment creation", err)
 		return
 	}
 
@@ -347,8 +351,7 @@ func (s *server) handleGetEnvironment(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := s.authorizer.AuthorizeEnvironment(r.Context(), principal.User.ID, id, auth.PermEnvironmentRead); err != nil {
 		if errors.Is(err, auth.ErrForbidden) {
-			s.recordAuthzDenied(r.Context(), principal.User.ID, &id, "environment", id.String(), "GET /api/v1/environments/{environment_id}", string(auth.PermEnvironmentRead))
-			s.writeError(w, r, http.StatusForbidden, "forbidden", "insufficient permissions for target environment")
+			s.denyWithAudit(w, r, principal.User.ID, &id, "environment", id.String(), "GET /api/v1/environments/{environment_id}", string(auth.PermEnvironmentRead), "insufficient permissions for target environment")
 			return
 		}
 		s.handleStoreError(w, r, "authorize environment read", err)
@@ -401,8 +404,7 @@ func (s *server) handleListAuditEntries(w http.ResponseWriter, r *http.Request) 
 	if filter.EnvironmentID != nil {
 		if _, err := s.authorizer.AuthorizeEnvironment(r.Context(), principal.User.ID, *filter.EnvironmentID, auth.PermAuditRead); err != nil {
 			if errors.Is(err, auth.ErrForbidden) {
-				s.recordAuthzDenied(r.Context(), principal.User.ID, filter.EnvironmentID, "environment", filter.EnvironmentID.String(), "GET /api/v1/audit", string(auth.PermAuditRead))
-				s.writeError(w, r, http.StatusForbidden, "forbidden", "insufficient permissions for target environment")
+				s.denyWithAudit(w, r, principal.User.ID, filter.EnvironmentID, "environment", filter.EnvironmentID.String(), "GET /api/v1/audit", string(auth.PermAuditRead), "insufficient permissions for target environment")
 				return
 			}
 			s.handleStoreError(w, r, "authorize audit read", err)
@@ -415,8 +417,7 @@ func (s *server) handleListAuditEntries(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if !hasAny {
-			s.recordAuthzDenied(r.Context(), principal.User.ID, nil, "audit", "", "GET /api/v1/audit", string(auth.PermAuditRead))
-			s.writeError(w, r, http.StatusForbidden, "forbidden", "active environment membership required")
+			s.denyWithAudit(w, r, principal.User.ID, nil, "audit", "", "GET /api/v1/audit", string(auth.PermAuditRead), "active environment membership required")
 			return
 		}
 		filter.AccessibleByUserID = &principal.User.ID
@@ -438,19 +439,17 @@ func (s *server) handleListAuditEntries(w http.ResponseWriter, r *http.Request) 
 
 func (s *server) handleVerifyAudit(w http.ResponseWriter, r *http.Request) {
 	principal, ok := PrincipalFromContext(r.Context())
-	if !ok || s.rbacStore == nil {
+	if !ok || s.authorizer == nil {
 		s.writeError(w, r, http.StatusUnauthorized, "unauthenticated", "authentication required")
 		return
 	}
 
-	hasAny, err := s.rbacStore.HasAnyMembership(r.Context(), principal.User.ID)
-	if err != nil {
-		s.handleStoreError(w, r, "check user memberships", err)
-		return
-	}
-	if !hasAny {
-		s.recordAuthzDenied(r.Context(), principal.User.ID, nil, "audit", "", "GET /api/v1/audit/verify", string(auth.PermAuditVerify))
-		s.writeError(w, r, http.StatusForbidden, "forbidden", "active environment membership required")
+	if err := s.authorizer.AuthorizeOrg(r.Context(), principal.User, auth.PermOrgAuditVerify); err != nil {
+		if errors.Is(err, auth.ErrForbidden) {
+			s.denyWithAudit(w, r, principal.User.ID, nil, "audit", "", "GET /api/v1/audit/verify", string(auth.PermOrgAuditVerify), "organization administrator role required")
+			return
+		}
+		s.handleStoreError(w, r, "authorize global audit verification", err)
 		return
 	}
 

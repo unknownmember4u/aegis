@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -33,15 +34,17 @@ var testArgon2Params = auth.Argon2Params{
 type stubStore struct {
 	mu sync.Mutex
 
-	pingErr      error
-	hasUsersErr  error
-	getUserErr   error
-	getSessErr   error
-	createEnvErr error
-	getEnvErr    error
-	listAuditErr error
-	hasAdminErr  error
-	hasAnyErr    error
+	pingErr          error
+	hasUsersErr      error
+	getUserErr       error
+	getSessErr       error
+	createEnvErr     error
+	getEnvErr        error
+	listAuditErr     error
+	appendAuditErr   error
+	updateOrgRoleErr error
+	hasAdminErr      error
+	hasAnyErr        error
 
 	usersByID      map[uuid.UUID]store.User
 	usersByEmail   map[string]store.User
@@ -134,6 +137,7 @@ func (s *stubStore) BootstrapAdmin(ctx context.Context, input store.BootstrapAdm
 		Email:        strings.ToLower(strings.TrimSpace(input.Email)),
 		PasswordHash: input.PasswordHash,
 		Status:       store.UserStatusActive,
+		OrgRole:      store.OrgRoleAdmin,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
@@ -183,11 +187,26 @@ func (s *stubStore) CreateUser(ctx context.Context, input store.CreateUserInput)
 		Email:        email,
 		PasswordHash: input.PasswordHash,
 		Status:       status,
+		OrgRole:      store.OrgRoleMember,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
 	s.usersByID[u.ID] = u
 	s.usersByEmail[email] = u
+	targetType := "user"
+	targetID := u.ID.String()
+	raw, _ := json.Marshal(map[string]any{"email": u.Email, "org_role": u.OrgRole, "status": u.Status})
+	s.auditEntries = append(s.auditEntries, store.AuditEntry{
+		ID:            uuid.New(),
+		OccurredAt:    now,
+		ActorUserID:   input.ActorUserID,
+		EventType:     "user.provisioned",
+		TargetType:    &targetType,
+		TargetID:      &targetID,
+		Outcome:       store.AuditOutcomeSuccess,
+		CorrelationID: input.CorrelationID,
+		Details:       raw,
+	})
 	return u, nil
 }
 
@@ -223,9 +242,68 @@ func (s *stubStore) UpdateUserStatus(ctx context.Context, input store.UpdateUser
 	if !ok {
 		return store.User{}, store.ErrNotFound
 	}
+	if u.OrgRole == store.OrgRoleAdmin && u.Status == store.UserStatusActive && input.Status != store.UserStatusActive {
+		activeOrgAdmins := 0
+		for _, candidate := range s.usersByID {
+			if candidate.OrgRole == store.OrgRoleAdmin && candidate.Status == store.UserStatusActive {
+				activeOrgAdmins++
+			}
+		}
+		if activeOrgAdmins <= 1 {
+			return store.User{}, store.ErrLastOrgAdmin
+		}
+	}
 	u.Status = input.Status
+	u.UpdatedAt = time.Now().UTC()
 	s.usersByID[u.ID] = u
 	s.usersByEmail[u.Email] = u
+	return u, nil
+}
+
+func (s *stubStore) UpdateUserOrgRole(ctx context.Context, input store.UpdateUserOrgRoleInput) (store.User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.updateOrgRoleErr != nil {
+		return store.User{}, s.updateOrgRoleErr
+	}
+	if !store.IsValidOrgRole(input.OrgRole) {
+		return store.User{}, store.ErrInvalidInput
+	}
+	u, ok := s.usersByID[input.UserID]
+	if !ok {
+		return store.User{}, store.ErrNotFound
+	}
+	if u.OrgRole == store.OrgRoleAdmin && u.Status == store.UserStatusActive && input.OrgRole != store.OrgRoleAdmin {
+		activeOrgAdmins := 0
+		for _, candidate := range s.usersByID {
+			if candidate.OrgRole == store.OrgRoleAdmin && candidate.Status == store.UserStatusActive {
+				activeOrgAdmins++
+			}
+		}
+		if activeOrgAdmins <= 1 {
+			return store.User{}, store.ErrLastOrgAdmin
+		}
+	}
+	prev := u.OrgRole
+	now := time.Now().UTC()
+	u.OrgRole = input.OrgRole
+	u.UpdatedAt = now
+	s.usersByID[u.ID] = u
+	s.usersByEmail[u.Email] = u
+	targetType := "user"
+	targetID := u.ID.String()
+	raw, _ := json.Marshal(map[string]any{"previous_org_role": prev, "org_role": u.OrgRole})
+	s.auditEntries = append(s.auditEntries, store.AuditEntry{
+		ID:            uuid.New(),
+		OccurredAt:    now,
+		ActorUserID:   input.ActorUserID,
+		EventType:     "user.org_role_changed",
+		TargetType:    &targetType,
+		TargetID:      &targetID,
+		Outcome:       store.AuditOutcomeSuccess,
+		CorrelationID: input.CorrelationID,
+		Details:       raw,
+	})
 	return u, nil
 }
 
@@ -308,6 +386,9 @@ func (s *stubStore) RevokeAllUserSessions(ctx context.Context, userID uuid.UUID,
 func (s *stubStore) AppendAuditEntry(ctx context.Context, input store.AuditEntryInput) (store.AuditEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.appendAuditErr != nil {
+		return store.AuditEntry{}, s.appendAuditErr
+	}
 	raw, _ := json.Marshal(input.Details)
 	entry := store.AuditEntry{
 		ID:            uuid.New(),
@@ -440,12 +521,162 @@ func (s *stubStore) HasAnyMembership(ctx context.Context, userID uuid.UUID) (boo
 }
 
 func (s *stubStore) ListEnvironmentMemberships(ctx context.Context, environmentID uuid.UUID, limit, offset int) ([]store.EnvironmentMembershipDetail, int, error) {
-	return nil, 0, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var items []store.EnvironmentMembershipDetail
+	for k, m := range s.memberships {
+		if k[1] != environmentID {
+			continue
+		}
+		u := s.usersByID[k[0]]
+		items = append(items, store.EnvironmentMembershipDetail{
+			UserID:        u.ID,
+			Email:         u.Email,
+			UserStatus:    u.Status,
+			EnvironmentID: environmentID,
+			Role:          m.Role,
+			CreatedAt:     m.CreatedAt,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Email == items[j].Email {
+			return items[i].UserID.String() < items[j].UserID.String()
+		}
+		return items[i].Email < items[j].Email
+	})
+	total := len(items)
+	if offset >= len(items) {
+		return []store.EnvironmentMembershipDetail{}, total, nil
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	return items[offset:end], total, nil
 }
+
+func (s *stubStore) GetEnvironmentMembershipDetail(ctx context.Context, userID, environmentID uuid.UUID) (store.EnvironmentMembershipDetail, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.memberships[[2]uuid.UUID{userID, environmentID}]
+	if !ok {
+		return store.EnvironmentMembershipDetail{}, store.ErrNotFound
+	}
+	u := s.usersByID[userID]
+	return store.EnvironmentMembershipDetail{
+		UserID:        u.ID,
+		Email:         u.Email,
+		UserStatus:    u.Status,
+		EnvironmentID: environmentID,
+		Role:          m.Role,
+		CreatedAt:     m.CreatedAt,
+	}, nil
+}
+
 func (s *stubStore) UpsertEnvironmentMembership(ctx context.Context, input store.UpsertMembershipInput) (store.EnvironmentMembership, error) {
-	return store.EnvironmentMembership{}, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !store.IsValidRole(input.Role) {
+		return store.EnvironmentMembership{}, store.ErrInvalidInput
+	}
+	var envFound *store.Environment
+	for i := range s.envs {
+		if s.envs[i].ID == input.EnvironmentID {
+			envFound = &s.envs[i]
+			break
+		}
+	}
+	if envFound == nil {
+		return store.EnvironmentMembership{}, store.ErrNotFound
+	}
+	if _, ok := s.usersByID[input.UserID]; !ok {
+		return store.EnvironmentMembership{}, store.ErrNotFound
+	}
+	key := [2]uuid.UUID{input.UserID, input.EnvironmentID}
+	prev, existed := s.memberships[key]
+	if existed && prev.Role == store.RoleAdmin && input.Role != store.RoleAdmin {
+		admins := 0
+		for k, m := range s.memberships {
+			if k[1] == input.EnvironmentID && m.Role == store.RoleAdmin {
+				admins++
+			}
+		}
+		if admins <= 1 {
+			return store.EnvironmentMembership{}, store.ErrLastAdmin
+		}
+	}
+	now := time.Now().UTC()
+	createdAt := now
+	if existed {
+		createdAt = prev.CreatedAt
+	}
+	m := store.EnvironmentMembership{
+		UserID:            input.UserID,
+		EnvironmentID:     input.EnvironmentID,
+		Role:              input.Role,
+		EnvironmentStatus: envFound.Status,
+		CreatedAt:         createdAt,
+	}
+	s.memberships[key] = m
+	ev := "membership.created"
+	details := map[string]any{"role": input.Role}
+	if existed {
+		ev = "membership.role_changed"
+		details["previous_role"] = prev.Role
+	}
+	raw, _ := json.Marshal(details)
+	targetType := "user"
+	targetID := input.UserID.String()
+	s.auditEntries = append(s.auditEntries, store.AuditEntry{
+		ID:            uuid.New(),
+		OccurredAt:    now,
+		EnvironmentID: &input.EnvironmentID,
+		ActorUserID:   input.ActorUserID,
+		EventType:     ev,
+		TargetType:    &targetType,
+		TargetID:      &targetID,
+		Outcome:       store.AuditOutcomeSuccess,
+		CorrelationID: input.CorrelationID,
+		Details:       raw,
+	})
+	return m, nil
 }
+
 func (s *stubStore) DeleteEnvironmentMembership(ctx context.Context, input store.DeleteMembershipInput) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := [2]uuid.UUID{input.UserID, input.EnvironmentID}
+	prev, existed := s.memberships[key]
+	if !existed {
+		return store.ErrNotFound
+	}
+	if prev.Role == store.RoleAdmin {
+		admins := 0
+		for k, m := range s.memberships {
+			if k[1] == input.EnvironmentID && m.Role == store.RoleAdmin {
+				admins++
+			}
+		}
+		if admins <= 1 {
+			return store.ErrLastAdmin
+		}
+	}
+	delete(s.memberships, key)
+	raw, _ := json.Marshal(map[string]any{"previous_role": prev.Role})
+	targetType := "user"
+	targetID := input.UserID.String()
+	s.auditEntries = append(s.auditEntries, store.AuditEntry{
+		ID:            uuid.New(),
+		OccurredAt:    time.Now().UTC(),
+		EnvironmentID: &input.EnvironmentID,
+		ActorUserID:   input.ActorUserID,
+		EventType:     "membership.deleted",
+		TargetType:    &targetType,
+		TargetID:      &targetID,
+		Outcome:       store.AuditOutcomeSuccess,
+		CorrelationID: input.CorrelationID,
+		Details:       raw,
+	})
 	return nil
 }
 
@@ -496,6 +727,10 @@ func newTestHandler(t *testing.T, st *stubStore, verifier AuditVerifier, logger 
 }
 
 func seedAuthenticatedSession(t *testing.T, st *stubStore, role string, env store.Environment) (store.User, *http.Cookie) {
+	return seedUserWithSession(t, st, store.OrgRoleMember, role, env)
+}
+
+func seedUserWithSession(t *testing.T, st *stubStore, orgRole, role string, env store.Environment) (store.User, *http.Cookie) {
 	t.Helper()
 	hasher, err := auth.NewPasswordHasher(testArgon2Params, 2)
 	if err != nil {
@@ -506,22 +741,40 @@ func seedAuthenticatedSession(t *testing.T, st *stubStore, role string, env stor
 		t.Fatalf("Hash: %v", err)
 	}
 	u, err := st.CreateUser(context.Background(), store.CreateUserInput{
-		Email:        role + "-" + uuid.NewString()[:8] + "@example.com",
+		Email:        orgRole + "-" + role + "-" + uuid.NewString()[:8] + "@example.com",
 		PasswordHash: pwHash,
 		Status:       store.UserStatusActive,
 	})
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
+	if orgRole != "" && orgRole != store.OrgRoleMember {
+		st.mu.Lock()
+		u.OrgRole = orgRole
+		st.usersByID[u.ID] = u
+		st.usersByEmail[u.Email] = u
+		st.mu.Unlock()
+	}
 	if env.ID != uuid.Nil {
 		st.mu.Lock()
-		st.envs = append(st.envs, env)
-		st.memberships[[2]uuid.UUID{u.ID, env.ID}] = store.EnvironmentMembership{
-			UserID:            u.ID,
-			EnvironmentID:     env.ID,
-			Role:              role,
-			EnvironmentStatus: "active",
-			CreatedAt:         time.Now().UTC(),
+		envExists := false
+		for _, existing := range st.envs {
+			if existing.ID == env.ID {
+				envExists = true
+				break
+			}
+		}
+		if !envExists {
+			st.envs = append(st.envs, env)
+		}
+		if role != "" {
+			st.memberships[[2]uuid.UUID{u.ID, env.ID}] = store.EnvironmentMembership{
+				UserID:            u.ID,
+				EnvironmentID:     env.ID,
+				Role:              role,
+				EnvironmentStatus: "active",
+				CreatedAt:         time.Now().UTC(),
+			}
 		}
 		st.mu.Unlock()
 	}
@@ -619,7 +872,13 @@ func TestHealthAndVersionEndpoints(t *testing.T) {
 func TestEnvironmentAndAuditHandlers(t *testing.T) {
 	envID := uuid.New()
 	st := newStubStore()
-	_, sessCookie := seedAuthenticatedSession(t, st, store.RoleAdmin, store.Environment{
+	_, sessCookie := seedUserWithSession(t, st, store.OrgRoleAdmin, store.RoleAdmin, store.Environment{
+		ID:     envID,
+		Name:   "Dev",
+		Slug:   "dev",
+		Status: "active",
+	})
+	_, envOnlyAdminCookie := seedUserWithSession(t, st, store.OrgRoleMember, store.RoleAdmin, store.Environment{
 		ID:     envID,
 		Name:   "Dev",
 		Slug:   "dev",
@@ -738,12 +997,33 @@ func TestEnvironmentAndAuditHandlers(t *testing.T) {
 			t.Fatalf("unexpected report: %+v", rep)
 		}
 	})
+
+	t.Run("env-only admin denied global org endpoints", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/environments", strings.NewReader(`{"name":"Prod","slug":"prod"}`))
+		req.Header.Set("Origin", testTrustedOrigin)
+		req.Header.Set(csrfHeaderName, csrfToken)
+		req.AddCookie(csrfCookie)
+		req.AddCookie(envOnlyAdminCookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("env-only admin POST /environments = %d, want 403", rec.Code)
+		}
+
+		req = httptest.NewRequest(http.MethodGet, "/api/v1/audit/verify", nil)
+		req.AddCookie(envOnlyAdminCookie)
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("env-only admin GET /audit/verify = %d, want 403", rec.Code)
+		}
+	})
 }
 
 func TestPanicRecoveryAndBodyLimit(t *testing.T) {
 	var logBuf bytes.Buffer
 	st := newStubStore()
-	_, sessCookie := seedAuthenticatedSession(t, st, store.RoleAdmin, store.Environment{
+	_, sessCookie := seedUserWithSession(t, st, store.OrgRoleAdmin, store.RoleAdmin, store.Environment{
 		ID:     uuid.New(),
 		Name:   "Dev",
 		Slug:   "dev",

@@ -25,6 +25,11 @@ const (
 	// RoleAdmin grants environment administration and defined lower-level permissions.
 	RoleAdmin = "admin"
 
+	// OrgRoleMember is the default organization role with no global administration privileges.
+	OrgRoleMember = "member"
+	// OrgRoleAdmin grants organization-level administration capabilities without implicit environment membership.
+	OrgRoleAdmin = "org_admin"
+
 	// UserStatusActive indicates an active user account permitted to authenticate.
 	UserStatusActive = "active"
 	// UserStatusDisabled indicates a disabled user account barred from authentication.
@@ -52,6 +57,8 @@ var (
 	ErrBootstrapCompleted = errors.New("initial administrator bootstrap has already been completed")
 	// ErrLastAdmin indicates an operation would remove or demote the last admin of an environment.
 	ErrLastAdmin = errors.New("cannot remove or demote the last administrator of an environment")
+	// ErrLastOrgAdmin indicates an operation would demote or disable the last active organization administrator.
+	ErrLastOrgAdmin = errors.New("cannot remove or demote the last active organization administrator")
 
 	zeroTokenHash [32]byte
 
@@ -78,6 +85,7 @@ type User struct {
 	Email        string    `json:"email"`
 	PasswordHash string    `json:"-"`
 	Status       string    `json:"status"`
+	OrgRole      string    `json:"org_role"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
 }
@@ -88,6 +96,7 @@ func (u User) LogValue() slog.Value {
 		slog.String("id", u.ID.String()),
 		slog.String("email", u.Email),
 		slog.String("status", u.Status),
+		slog.String("org_role", u.OrgRole),
 	)
 }
 
@@ -171,6 +180,14 @@ type UpdateUserStatusInput struct {
 	CorrelationID *uuid.UUID
 }
 
+// UpdateUserOrgRoleInput contains inputs for granting or revoking org_admin on a user.
+type UpdateUserOrgRoleInput struct {
+	UserID        uuid.UUID
+	OrgRole       string
+	ActorUserID   *uuid.UUID
+	CorrelationID *uuid.UUID
+}
+
 // CreateSessionInput contains inputs for creating a hashed session record.
 type CreateSessionInput struct {
 	UserID        uuid.UUID
@@ -234,6 +251,7 @@ type AuthStore interface {
 	GetUserByEmail(ctx context.Context, email string) (User, error)
 	GetUserByID(ctx context.Context, id uuid.UUID) (User, error)
 	UpdateUserStatus(ctx context.Context, input UpdateUserStatusInput) (User, error)
+	UpdateUserOrgRole(ctx context.Context, input UpdateUserOrgRoleInput) (User, error)
 	CreateSession(ctx context.Context, input CreateSessionInput) (Session, error)
 	GetActiveSessionByTokenHash(ctx context.Context, tokenHash [32]byte) (AuthenticatedSession, error)
 	TouchSession(ctx context.Context, sessionID uuid.UUID) error
@@ -253,6 +271,7 @@ type RBACStore interface {
 	HasAnyAdminMembership(ctx context.Context, userID uuid.UUID) (bool, error)
 	HasAnyMembership(ctx context.Context, userID uuid.UUID) (bool, error)
 	ListEnvironmentMemberships(ctx context.Context, environmentID uuid.UUID, limit, offset int) ([]EnvironmentMembershipDetail, int, error)
+	GetEnvironmentMembershipDetail(ctx context.Context, userID, environmentID uuid.UUID) (EnvironmentMembershipDetail, error)
 	UpsertEnvironmentMembership(ctx context.Context, input UpsertMembershipInput) (EnvironmentMembership, error)
 	DeleteEnvironmentMembership(ctx context.Context, input DeleteMembershipInput) error
 }
@@ -276,6 +295,11 @@ func IsValidRole(role string) bool {
 // IsValidUserStatus returns true when status is active or disabled.
 func IsValidUserStatus(status string) bool {
 	return status == UserStatusActive || status == UserStatusDisabled
+}
+
+// IsValidOrgRole returns true when role is member or org_admin.
+func IsValidOrgRole(role string) bool {
+	return role == OrgRoleMember || role == OrgRoleAdmin
 }
 
 // IsValidAuditOutcome returns true when outcome matches the audit_entries CHECK constraint.
@@ -331,15 +355,16 @@ func (d *DB) BootstrapAdmin(ctx context.Context, input BootstrapAdminInput) (Boo
 		}
 
 		const insertUser = `
-			INSERT INTO users (email, password_hash, status)
-			VALUES ($1, $2, $3)
-			RETURNING id, email, password_hash, status, created_at, updated_at
+			INSERT INTO users (email, password_hash, status, org_role)
+			VALUES ($1, $2, $3, $4)
+			RETURNING id, email, password_hash, status, org_role, created_at, updated_at
 		`
-		if err := tx.QueryRowContext(ctx, insertUser, email, input.PasswordHash, UserStatusActive).Scan(
+		if err := tx.QueryRowContext(ctx, insertUser, email, input.PasswordHash, UserStatusActive, OrgRoleAdmin).Scan(
 			&result.User.ID,
 			&result.User.Email,
 			&result.User.PasswordHash,
 			&result.User.Status,
+			&result.User.OrgRole,
 			&result.User.CreatedAt,
 			&result.User.UpdatedAt,
 		); err != nil {
@@ -411,15 +436,16 @@ func (d *DB) CreateUser(ctx context.Context, input CreateUserInput) (User, error
 		}
 
 		const insertUser = `
-			INSERT INTO users (email, password_hash, status)
-			VALUES ($1, $2, $3)
-			RETURNING id, email, password_hash, status, created_at, updated_at
+			INSERT INTO users (email, password_hash, status, org_role)
+			VALUES ($1, $2, $3, $4)
+			RETURNING id, email, password_hash, status, org_role, created_at, updated_at
 		`
-		if err := tx.QueryRowContext(ctx, insertUser, email, input.PasswordHash, status).Scan(
+		if err := tx.QueryRowContext(ctx, insertUser, email, input.PasswordHash, status, OrgRoleMember).Scan(
 			&user.ID,
 			&user.Email,
 			&user.PasswordHash,
 			&user.Status,
+			&user.OrgRole,
 			&user.CreatedAt,
 			&user.UpdatedAt,
 		); err != nil {
@@ -459,7 +485,7 @@ func (d *DB) GetUserByEmail(ctx context.Context, email string) (User, error) {
 	}
 
 	const query = `
-		SELECT id, email, password_hash, status, created_at, updated_at
+		SELECT id, email, password_hash, status, org_role, created_at, updated_at
 		FROM users
 		WHERE LOWER(email) = LOWER($1)
 	`
@@ -469,6 +495,7 @@ func (d *DB) GetUserByEmail(ctx context.Context, email string) (User, error) {
 		&u.Email,
 		&u.PasswordHash,
 		&u.Status,
+		&u.OrgRole,
 		&u.CreatedAt,
 		&u.UpdatedAt,
 	)
@@ -487,7 +514,7 @@ func (d *DB) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
 		return User{}, fmt.Errorf("%w: user ID is required", ErrInvalidInput)
 	}
 	const query = `
-		SELECT id, email, status, created_at, updated_at
+		SELECT id, email, status, org_role, created_at, updated_at
 		FROM users
 		WHERE id = $1
 	`
@@ -496,6 +523,7 @@ func (d *DB) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
 		&u.ID,
 		&u.Email,
 		&u.Status,
+		&u.OrgRole,
 		&u.CreatedAt,
 		&u.UpdatedAt,
 	)
@@ -509,6 +537,7 @@ func (d *DB) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
 }
 
 // UpdateUserStatus updates a user's status and revokes active sessions when disabled.
+// It fails with ErrLastOrgAdmin if disabling the sole active organization administrator.
 func (d *DB) UpdateUserStatus(ctx context.Context, input UpdateUserStatusInput) (User, error) {
 	if input.UserID == uuid.Nil {
 		return User{}, fmt.Errorf("%w: user ID is required", ErrInvalidInput)
@@ -519,16 +548,40 @@ func (d *DB) UpdateUserStatus(ctx context.Context, input UpdateUserStatusInput) 
 
 	var user User
 	err := d.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, usersBootstrapLockID); err != nil {
+			return fmt.Errorf("acquire user lock: %w", err)
+		}
+
+		var prevStatus, prevOrgRole string
+		err := tx.QueryRowContext(ctx, `SELECT status, org_role FROM users WHERE id = $1 FOR UPDATE`, input.UserID).Scan(&prevStatus, &prevOrgRole)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock user for status update: %w", err)
+		}
+
+		if input.Status == UserStatusDisabled && prevStatus == UserStatusActive && prevOrgRole == OrgRoleAdmin {
+			activeAdmins, err := countActiveOrgAdminsTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if activeAdmins <= 1 {
+				return ErrLastOrgAdmin
+			}
+		}
+
 		const updateQ = `
 			UPDATE users
 			SET status = $2, updated_at = NOW()
 			WHERE id = $1
-			RETURNING id, email, status, created_at, updated_at
+			RETURNING id, email, status, org_role, created_at, updated_at
 		`
-		err := tx.QueryRowContext(ctx, updateQ, input.UserID, input.Status).Scan(
+		err = tx.QueryRowContext(ctx, updateQ, input.UserID, input.Status).Scan(
 			&user.ID,
 			&user.Email,
 			&user.Status,
+			&user.OrgRole,
 			&user.CreatedAt,
 			&user.UpdatedAt,
 		)
@@ -574,6 +627,105 @@ func (d *DB) UpdateUserStatus(ctx context.Context, input UpdateUserStatusInput) 
 		return User{}, err
 	}
 	return user, nil
+}
+
+// UpdateUserOrgRole grants or revokes org_admin for a user inside an atomic transaction.
+// It fails with ErrLastOrgAdmin if demoting the last active organization administrator.
+func (d *DB) UpdateUserOrgRole(ctx context.Context, input UpdateUserOrgRoleInput) (User, error) {
+	if input.UserID == uuid.Nil {
+		return User{}, fmt.Errorf("%w: user ID is required", ErrInvalidInput)
+	}
+	if !IsValidOrgRole(input.OrgRole) {
+		return User{}, fmt.Errorf("%w: invalid org_role %q", ErrInvalidInput, input.OrgRole)
+	}
+
+	var user User
+	err := d.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, usersBootstrapLockID); err != nil {
+			return fmt.Errorf("acquire user lock: %w", err)
+		}
+
+		var prevStatus, prevOrgRole string
+		err := tx.QueryRowContext(ctx, `SELECT status, org_role FROM users WHERE id = $1 FOR UPDATE`, input.UserID).Scan(&prevStatus, &prevOrgRole)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock user for org role update: %w", err)
+		}
+
+		if input.OrgRole == OrgRoleAdmin && prevStatus != UserStatusActive {
+			return fmt.Errorf("%w: cannot grant org_admin to a disabled user", ErrInvalidInput)
+		}
+		if prevOrgRole == OrgRoleAdmin && input.OrgRole != OrgRoleAdmin && prevStatus == UserStatusActive {
+			activeAdmins, err := countActiveOrgAdminsTx(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if activeAdmins <= 1 {
+				return ErrLastOrgAdmin
+			}
+		}
+
+		const updateQ = `
+			UPDATE users
+			SET org_role = $2, updated_at = NOW()
+			WHERE id = $1
+			RETURNING id, email, status, org_role, created_at, updated_at
+		`
+		if err := tx.QueryRowContext(ctx, updateQ, input.UserID, input.OrgRole).Scan(
+			&user.ID,
+			&user.Email,
+			&user.Status,
+			&user.OrgRole,
+			&user.CreatedAt,
+			&user.UpdatedAt,
+		); err != nil {
+			return mapPGError("update user org_role", err)
+		}
+
+		targetType := "user"
+		targetID := user.ID.String()
+		if _, err := appendAuditEntryTx(ctx, tx, AuditEntryInput{
+			ActorUserID:   input.ActorUserID,
+			EventType:     "user.org_role_changed",
+			TargetType:    &targetType,
+			TargetID:      &targetID,
+			Outcome:       AuditOutcomeSuccess,
+			CorrelationID: input.CorrelationID,
+			Details: map[string]any{
+				"previous_org_role": prevOrgRole,
+				"org_role":          user.OrgRole,
+			},
+		}); err != nil {
+			return fmt.Errorf("append org role change audit entry: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return User{}, err
+	}
+	return user, nil
+}
+
+func countActiveOrgAdminsTx(ctx context.Context, tx *sql.Tx) (int, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM users WHERE org_role = 'org_admin' AND status = 'active' FOR UPDATE`)
+	if err != nil {
+		return 0, fmt.Errorf("lock active org admins: %w", err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return 0, fmt.Errorf("scan active org admin: %w", err)
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("iterate active org admins: %w", err)
+	}
+	return count, nil
 }
 
 // CreateSession stores a SHA-256 hashed session token and optionally appends a login audit entry atomically.
@@ -652,7 +804,7 @@ func (d *DB) GetActiveSessionByTokenHash(ctx context.Context, tokenHash [32]byte
 	const query = `
 		SELECT
 			s.id, s.user_id, s.created_at, s.expires_at, s.last_seen_at, s.revoked_at,
-			u.id, u.email, u.status, u.created_at, u.updated_at
+			u.id, u.email, u.status, u.org_role, u.created_at, u.updated_at
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = $1
@@ -672,6 +824,7 @@ func (d *DB) GetActiveSessionByTokenHash(ctx context.Context, tokenHash [32]byte
 		&out.User.ID,
 		&out.User.Email,
 		&out.User.Status,
+		&out.User.OrgRole,
 		&out.User.CreatedAt,
 		&out.User.UpdatedAt,
 	)
@@ -1176,6 +1329,36 @@ func (d *DB) ListEnvironmentMemberships(ctx context.Context, environmentID uuid.
 	return items, total, nil
 }
 
+// GetEnvironmentMembershipDetail fetches one membership with user metadata for environmentID.
+func (d *DB) GetEnvironmentMembershipDetail(ctx context.Context, userID, environmentID uuid.UUID) (EnvironmentMembershipDetail, error) {
+	if userID == uuid.Nil || environmentID == uuid.Nil {
+		return EnvironmentMembershipDetail{}, fmt.Errorf("%w: user_id and environment_id are required", ErrInvalidInput)
+	}
+
+	const query = `
+		SELECT m.user_id, u.email, u.status, m.environment_id, m.role, m.created_at
+		FROM environment_memberships m
+		JOIN users u ON u.id = m.user_id
+		WHERE m.user_id = $1 AND m.environment_id = $2
+	`
+	var m EnvironmentMembershipDetail
+	err := d.pool.QueryRowContext(ctx, query, userID, environmentID).Scan(
+		&m.UserID,
+		&m.Email,
+		&m.UserStatus,
+		&m.EnvironmentID,
+		&m.Role,
+		&m.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return EnvironmentMembershipDetail{}, ErrNotFound
+	}
+	if err != nil {
+		return EnvironmentMembershipDetail{}, fmt.Errorf("get environment membership detail: %w", err)
+	}
+	return m, nil
+}
+
 // UpsertEnvironmentMembership assigns or updates a user's role in an environment.
 // It locks the environment row to serialize concurrent membership updates and fails with
 // ErrLastAdmin if an update would demote the sole administrator of the environment.
@@ -1216,12 +1399,12 @@ func (d *DB) UpsertEnvironmentMembership(ctx context.Context, input UpsertMember
 		}
 		membership.EnvironmentStatus = envStatus
 
-		eventType := "membership.granted"
+		eventType := "membership.created"
 		details := map[string]any{
 			"role": input.Role,
 		}
 		if existed {
-			eventType = "membership.updated"
+			eventType = "membership.role_changed"
 			details["previous_role"] = prevRole
 		}
 
@@ -1284,7 +1467,7 @@ func (d *DB) DeleteEnvironmentMembership(ctx context.Context, input DeleteMember
 		if _, err := appendAuditEntryTx(ctx, tx, AuditEntryInput{
 			EnvironmentID: &input.EnvironmentID,
 			ActorUserID:   input.ActorUserID,
-			EventType:     "membership.revoked",
+			EventType:     "membership.deleted",
 			TargetType:    &targetType,
 			TargetID:      &targetID,
 			Outcome:       AuditOutcomeSuccess,

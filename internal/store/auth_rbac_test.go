@@ -60,6 +60,15 @@ func TestValidationHelpers(t *testing.T) {
 		t.Fatal("expected deleted user status to be invalid")
 	}
 
+	if !IsValidOrgRole(OrgRoleMember) || !IsValidOrgRole(OrgRoleAdmin) {
+		t.Fatal("expected member and org_admin org roles to be valid")
+	}
+	for _, r := range []string{"", "admin", "superadmin", "ORG_ADMIN"} {
+		if IsValidOrgRole(r) {
+			t.Errorf("IsValidOrgRole(%q) = true, want false", r)
+		}
+	}
+
 	for _, o := range []string{AuditOutcomeSuccess, AuditOutcomeFailure, AuditOutcomeDenied, AuditOutcomePending} {
 		if !IsValidAuditOutcome(o) {
 			t.Errorf("IsValidAuditOutcome(%q) = false, want true", o)
@@ -185,5 +194,19 @@ func TestStoreInputGuardsBeforeDB(t *testing.T) {
 		Outcome:   AuditOutcomeSuccess,
 	}); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("AppendAuditEntry empty event_type error = %v, want ErrInvalidInput", err)
+	}
+
+	if _, err := db.UpdateUserOrgRole(ctx, UpdateUserOrgRoleInput{
+		UserID:  uuid.Nil,
+		OrgRole: OrgRoleAdmin,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpdateUserOrgRole nil user error = %v, want ErrInvalidInput", err)
+	}
+
+	if _, err := db.UpdateUserOrgRole(ctx, UpdateUserOrgRoleInput{
+		UserID:  uuid.New(),
+		OrgRole: "superuser",
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("UpdateUserOrgRole invalid org_role error = %v, want ErrInvalidInput", err)
 	}
 }

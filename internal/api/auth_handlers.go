@@ -289,16 +289,21 @@ func (s *server) decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any)
 	return true
 }
 
-func (s *server) recordAuthzDenied(ctx context.Context, userID uuid.UUID, envID *uuid.UUID, targetType, targetID, route, permission string) {
+func (s *server) recordAuthzDenied(ctx context.Context, userID uuid.UUID, envID *uuid.UUID, targetType, targetID, route, permission string) error {
 	if s.authStore == nil {
-		return
+		return errors.New("audit store is not configured")
 	}
 	// Only attach environment_id when it references a persisted environment to preserve FK validity.
 	var validEnvID *uuid.UUID
-	if envID != nil && s.store != nil {
+	if envID != nil {
+		if s.store == nil {
+			return errors.New("store is not configured")
+		}
 		if _, err := s.store.GetEnvironment(ctx, *envID); err == nil {
 			id := *envID
 			validEnvID = &id
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
 		}
 	}
 	var tt, tid *string
@@ -311,7 +316,7 @@ func (s *server) recordAuthzDenied(ctx context.Context, userID uuid.UUID, envID 
 	if _, err := s.authStore.AppendAuditEntry(ctx, store.AuditEntryInput{
 		EnvironmentID: validEnvID,
 		ActorUserID:   &userID,
-		EventType:     "authz.denied",
+		EventType:     "authorization.denied",
 		TargetType:    tt,
 		TargetID:      tid,
 		Outcome:       store.AuditOutcomeDenied,
@@ -321,8 +326,18 @@ func (s *server) recordAuthzDenied(ctx context.Context, userID uuid.UUID, envID 
 			"permission": permission,
 		},
 	}); err != nil {
-		s.logger.Warn("failed to record authz.denied audit entry", "request_id", RequestIDFromContext(ctx), "error", err.Error())
+		return err
 	}
+	return nil
+}
+
+func (s *server) denyWithAudit(w http.ResponseWriter, r *http.Request, userID uuid.UUID, envID *uuid.UUID, targetType, targetID, route, permission, message string) {
+	if err := s.recordAuthzDenied(r.Context(), userID, envID, targetType, targetID, route, permission); err != nil {
+		s.logger.Error("mandatory authorization.denied audit recording failed", "request_id", RequestIDFromContext(r.Context()), "error", err.Error())
+		s.writeError(w, r, http.StatusInternalServerError, "internal_error", "internal server error")
+		return
+	}
+	s.writeError(w, r, http.StatusForbidden, "forbidden", message)
 }
 
 func correlationUUID(ctx context.Context) *uuid.UUID {

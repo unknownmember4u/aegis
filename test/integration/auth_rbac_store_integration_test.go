@@ -71,6 +71,9 @@ func TestStoreBootstrapRaceSafeAndProvisioning(t *testing.T) {
 	if winner.Membership.Role != store.RoleAdmin {
 		t.Fatalf("bootstrap membership role = %q, want admin", winner.Membership.Role)
 	}
+	if winner.User.OrgRole != store.OrgRoleAdmin {
+		t.Fatalf("bootstrap user org_role = %q, want org_admin", winner.User.OrgRole)
+	}
 
 	closedCount := 0
 	for err := range errs {
@@ -102,6 +105,9 @@ func TestStoreBootstrapRaceSafeAndProvisioning(t *testing.T) {
 	}
 	if provisioned.Email != "operator.one@example.com" {
 		t.Fatalf("normalized email = %q, want operator.one@example.com", provisioned.Email)
+	}
+	if provisioned.OrgRole != store.OrgRoleMember {
+		t.Fatalf("provisioned user org_role = %q, want member", provisioned.OrgRole)
 	}
 
 	if _, err := appStore.CreateUser(ctx, store.CreateUserInput{
@@ -439,6 +445,158 @@ func TestStoreEnvironmentMembershipsIsolationAndLastAdminProtection(t *testing.T
 	}
 	if okCount != 1 || lastAdminCount != 1 {
 		t.Fatalf("concurrent last-admin delete: ok=%d lastAdmin=%d, want 1 and 1", okCount, lastAdminCount)
+	}
+
+	rep, err := audit.VerifyChain(ctx, appStore.Raw())
+	if err != nil {
+		t.Fatalf("VerifyChain: %v", err)
+	}
+	if !rep.Valid || !rep.ChainHeadValid {
+		t.Fatalf("unexpected audit report: %+v", rep)
+	}
+}
+
+func TestStoreOrgRoleLifecycleAndMembershipDetail(t *testing.T) {
+	_, appStore := setupIsolatedTestDB(t)
+	ctx := context.Background()
+
+	boot, err := appStore.BootstrapAdmin(ctx, store.BootstrapAdminInput{
+		Email:           "org-admin1@example.com",
+		PasswordHash:    "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHQ$aGFzaGhhc2g",
+		EnvironmentName: "Alpha",
+		EnvironmentSlug: "alpha",
+	})
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	user2, err := appStore.CreateUser(ctx, store.CreateUserInput{
+		Email:        "member2@example.com",
+		PasswordHash: "$argon2id$v=19$m=65536,t=3,p=4$c2FsdHNhbHQ$aGFzaGhhc2g",
+		ActorUserID:  &boot.User.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser user2: %v", err)
+	}
+
+	// Cannot disable or demote sole active org_admin.
+	if _, err := appStore.UpdateUserStatus(ctx, store.UpdateUserStatusInput{
+		UserID:      boot.User.ID,
+		Status:      store.UserStatusDisabled,
+		ActorUserID: &boot.User.ID,
+	}); !errors.Is(err, store.ErrLastOrgAdmin) {
+		t.Fatalf("disabling last active org_admin error = %v, want ErrLastOrgAdmin", err)
+	}
+	if _, err := appStore.UpdateUserOrgRole(ctx, store.UpdateUserOrgRoleInput{
+		UserID:      boot.User.ID,
+		OrgRole:     store.OrgRoleMember,
+		ActorUserID: &boot.User.ID,
+	}); !errors.Is(err, store.ErrLastOrgAdmin) {
+		t.Fatalf("demoting last active org_admin error = %v, want ErrLastOrgAdmin", err)
+	}
+
+	// Promote user2 to org_admin, then race concurrent demotions of both org_admins.
+	promoted, err := appStore.UpdateUserOrgRole(ctx, store.UpdateUserOrgRoleInput{
+		UserID:      user2.ID,
+		OrgRole:     store.OrgRoleAdmin,
+		ActorUserID: &boot.User.ID,
+	})
+	if err != nil {
+		t.Fatalf("promote user2 to org_admin: %v", err)
+	}
+	if promoted.OrgRole != store.OrgRoleAdmin {
+		t.Fatalf("promoted org_role = %q, want org_admin", promoted.OrgRole)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, uid := range []uuid.UUID{boot.User.ID, user2.ID} {
+		wg.Add(1)
+		go func(target uuid.UUID) {
+			defer wg.Done()
+			<-start
+			_, err := appStore.UpdateUserOrgRole(ctx, store.UpdateUserOrgRoleInput{
+				UserID:      target,
+				OrgRole:     store.OrgRoleMember,
+				ActorUserID: &boot.User.ID,
+			})
+			errs <- err
+		}(uid)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	okCount, lastOrgAdminCount := 0, 0
+	for e := range errs {
+		switch {
+		case e == nil:
+			okCount++
+		case errors.Is(e, store.ErrLastOrgAdmin):
+			lastOrgAdminCount++
+		default:
+			t.Fatalf("unexpected concurrent org_role demotion error: %v", e)
+		}
+	}
+	if okCount != 1 || lastOrgAdminCount != 1 {
+		t.Fatalf("concurrent org_admin demote: ok=%d lastOrgAdmin=%d, want 1 and 1", okCount, lastOrgAdminCount)
+	}
+
+	// Membership detail + pagination + standardized audit events.
+	if _, err := appStore.UpsertEnvironmentMembership(ctx, store.UpsertMembershipInput{
+		UserID:        user2.ID,
+		EnvironmentID: boot.Environment.ID,
+		Role:          store.RoleOperator,
+		ActorUserID:   &boot.User.ID,
+	}); err != nil {
+		t.Fatalf("UpsertEnvironmentMembership create: %v", err)
+	}
+	if _, err := appStore.UpsertEnvironmentMembership(ctx, store.UpsertMembershipInput{
+		UserID:        user2.ID,
+		EnvironmentID: boot.Environment.ID,
+		Role:          store.RoleApprover,
+		ActorUserID:   &boot.User.ID,
+	}); err != nil {
+		t.Fatalf("UpsertEnvironmentMembership update: %v", err)
+	}
+
+	detail, err := appStore.GetEnvironmentMembershipDetail(ctx, user2.ID, boot.Environment.ID)
+	if err != nil {
+		t.Fatalf("GetEnvironmentMembershipDetail: %v", err)
+	}
+	if detail.Role != store.RoleApprover || detail.Email != "member2@example.com" || detail.UserStatus != store.UserStatusActive {
+		t.Fatalf("unexpected membership detail: %+v", detail)
+	}
+
+	items, total, err := appStore.ListEnvironmentMemberships(ctx, boot.Environment.ID, 1, 1)
+	if err != nil {
+		t.Fatalf("ListEnvironmentMemberships: %v", err)
+	}
+	if total != 2 || len(items) != 1 {
+		t.Fatalf("unexpected paginated memberships: total=%d len=%d", total, len(items))
+	}
+
+	if err := appStore.DeleteEnvironmentMembership(ctx, store.DeleteMembershipInput{
+		UserID:        user2.ID,
+		EnvironmentID: boot.Environment.ID,
+		ActorUserID:   &boot.User.ID,
+	}); err != nil {
+		t.Fatalf("DeleteEnvironmentMembership: %v", err)
+	}
+
+	entries, _, err := appStore.ListAuditEntries(ctx, store.AuditFilter{Limit: 50, Offset: 0})
+	if err != nil {
+		t.Fatalf("ListAuditEntries: %v", err)
+	}
+	seenEvents := map[string]bool{}
+	for _, entry := range entries {
+		seenEvents[entry.EventType] = true
+	}
+	for _, expected := range []string{"user.provisioned", "user.org_role_changed", "membership.created", "membership.role_changed", "membership.deleted"} {
+		if !seenEvents[expected] {
+			t.Fatalf("missing expected audit event %q in PostgreSQL audit log", expected)
+		}
 	}
 
 	rep, err := audit.VerifyChain(ctx, appStore.Raw())
